@@ -1,0 +1,237 @@
+import CryptoKit
+import Foundation
+
+/// B 站接口的错误，对应 wiliwili `ErrorCallback(message, code)` 的两个参数。
+struct BiliError: LocalizedError, Sendable {
+    let message: String
+    let code: Int
+
+    var errorDescription: String? { message }
+}
+
+/// B 站 HTTP 客户端，移植自 wiliwili `bilibili::HTTP`（`api/bilibili/util/http.hpp`）。
+///
+/// 与上游一致：固定的 User-Agent、Referer、Origin 请求头；Cookie 手动拼进请求头（上游注释：cpr 的 Cookie
+/// 算法不符合 RFC 6265，所以手动设置）；响应外层是 `{code, message, data|result}`，`code != 0` 时报错。
+/// 不同的是网络栈换成 URLSession（HTTP/2、HTTP/3 与系统连接复用），不再需要 curl 的 DNS 共享与线程锁。
+final class BiliHTTP: Sendable {
+    static let shared = BiliHTTP()
+
+    private let session: URLSession
+    let cookies = CookieStore()
+    let wbi = WBIKeyStore()
+
+    init() {
+        // Cookie 手动拼进请求头，所以用 api 配置（不带系统 Cookie 罐、不缓存）。
+        let config = NetClient.configuration(.api)
+        // 上游 HTTP::TIMEOUT 默认 10 秒。
+        config.timeoutIntervalForRequest = 10
+        config.httpAdditionalHeaders = [
+            "User-Agent": "wiliwili",
+            "Referer": "https://www.bilibili.com/client",
+            "Origin": "https://www.bilibili.com",
+        ]
+        session = URLSession(configuration: config)
+    }
+
+    /// GET 并解出 `data`（或 `result`）字段，对应上游 `getResultAsync`。
+    func getResult<T: Decodable & Sendable>(
+        _ url: String,
+        _ parameters: [(String, String)] = [],
+        as type: T.Type = T.self
+    ) async throws -> T {
+        let data = try await get(url, parameters)
+        return try Self.parseEnvelope(data, as: T.self)
+    }
+
+    /// APP 签名，对应上游 `HTTP::signParameters`：加 appkey、build、ts（毫秒），按编码后的 k=v 排序拼接，
+    /// `sign = md5(query + APP_SECRET)`。
+    static func signParameters(_ parameters: [(String, String)]) -> [(String, String)] {
+        var params = parameters
+        params += [("appkey", "aa1e74ee4874176e"), ("build", "1001011000"),
+                   ("ts", String(Int(Date().timeIntervalSince1970) * 1000))]
+        let sorted = params.map { "\(WBI.escape($0.0))=\(WBI.escape($0.1))" }.sorted()
+        let digest = Insecure.MD5.hash(data: Data((sorted.joined(separator: "&") + "54e6a9a31b911cd5fc0daa66ebf94bc4").utf8))
+        return params + [("sign", digest.map { String(format: "%02x", $0) }.joined())]
+    }
+
+    /// 先确保 WBI 口令，再加上 `wts` 与 `w_rid` 签名后 GET，对应上游 `getResultWithWbiAsync`。
+    func getResultWithWbi<T: Decodable & Sendable>(
+        _ url: String,
+        _ parameters: [(String, String)] = [],
+        as type: T.Type = T.self
+    ) async throws -> T {
+        let mixinKey = try await wbi.mixinKey(using: self)
+        let signed = WBI.sign(parameters, mixinKey: mixinKey)
+        return try await getResult(url, signed, as: T.self)
+    }
+
+    /// 发送 GET 请求，返回原始响应体；非 200 状态码按上游文案报错。
+    func get(_ url: String, _ parameters: [(String, String)] = []) async throws -> Data {
+        try await getRaw(url, parameters).0
+    }
+
+    /// 表单 POST，对应上游 `postResultAsync`：只检查外层 code，不关心 data。
+    /// `referer` 用来覆盖会话默认来源（直播发弹幕要带直播间地址）。
+    func postForm(_ url: String, _ form: [(String, String)], referer: String? = nil) async throws {
+        let data = try await postFormData(url, form, referer: referer)
+        struct Head: Decodable { let code: Int; let message: String?; let msg: String? }
+        guard let head = try? JSONDecoder().decode(Head.self, from: data) else {
+            throw BiliError(message: "Api error.", code: 200)
+        }
+        if head.code != 0 {
+            let text = [head.message, head.msg].compactMap { $0 }.first { !$0.isEmpty } ?? "\(head.code)"
+            throw BiliError(message: text, code: head.code)
+        }
+    }
+
+    /// 表单 POST 并解析 data（发评论后要拿到新评论）。
+    func postFormResult<T: Decodable & Sendable>(_ url: String, _ form: [(String, String)]) async throws -> T {
+        try Self.parseEnvelope(try await postFormData(url, form), as: T.self)
+    }
+
+    private func postFormData(_ url: String, _ form: [(String, String)], referer: String? = nil) async throws -> Data {
+        guard let requestURL = URL(string: url) else { throw BiliError(message: "Invalid url", code: -1) }
+        var request = URLRequest(url: requestURL)
+        request.httpMethod = "POST"
+        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        if let referer {
+            request.setValue(referer, forHTTPHeaderField: "Referer")
+            if let page = URL(string: referer), let scheme = page.scheme, let host = page.host {
+                request.setValue("\(scheme)://\(host)", forHTTPHeaderField: "Origin")
+            }
+        }
+        request.httpBody = Data(WBI.encodeQuery(form).utf8)
+        let cookieHeader = await cookies.headerValue()
+        if !cookieHeader.isEmpty { request.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw BiliError(message: error.localizedDescription, code: -1)
+        }
+        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+            throw BiliError(message: "Network error. [Status code: \(http.statusCode) ]", code: http.statusCode)
+        }
+        return data
+    }
+
+    /// 与 `get` 相同，另外返回响应头（登录轮询要从 Set-Cookie 里取 Cookie）。
+    /// `cookieOverride` 不为空时只发送这些 Cookie（对应上游轮询登录时临时替换 HTTP::COOKIES）。
+    func getRaw(
+        _ url: String, _ parameters: [(String, String)] = [], cookieOverride: [String: String]? = nil
+    ) async throws -> (Data, HTTPURLResponse) {
+        guard var components = URLComponents(string: url) else {
+            throw BiliError(message: "Invalid url: \(url)", code: -1)
+        }
+        if !parameters.isEmpty {
+            // 用与签名相同的编码，保证服务端校验 w_rid 时看到的是同一串参数。
+            components.percentEncodedQuery = WBI.encodeQuery(parameters)
+        }
+        guard let requestURL = components.url else {
+            throw BiliError(message: "Invalid url: \(url)", code: -1)
+        }
+        var request = URLRequest(url: requestURL)
+        let cookieHeader = if let cookieOverride {
+            cookieOverride.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+        } else {
+            await cookies.headerValue()
+        }
+        if !cookieHeader.isEmpty {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            throw BiliError(message: error.localizedDescription, code: -1)
+        }
+        guard let http = response as? HTTPURLResponse else { throw BiliError(message: "Network error", code: -1) }
+        if http.statusCode != 200 {
+            throw BiliError(
+                message: "Network error. [Status code: \(http.statusCode) ]", code: http.statusCode)
+        }
+        return (data, http)
+    }
+
+    /// 解析 `{code, message, data|result}` 外层，对应上游 `HTTP::parseJson`。
+    static func parseEnvelope<T: Decodable>(_ data: Data, as type: T.Type) throws -> T {
+        let envelope: Envelope<T>
+        do {
+            envelope = try JSONDecoder().decode(Envelope<T>.self, from: data)
+        } catch {
+            throw BiliError(message: "Api error. \n\(error)", code: 200)
+        }
+        guard envelope.code == 0 else {
+            throw BiliError(message: envelope.message ?? "Param error", code: envelope.code)
+        }
+        if let value = envelope.data ?? envelope.result {
+            return value
+        }
+        throw BiliError(message: "Cannot find data", code: -1)
+    }
+
+    private struct Envelope<T: Decodable>: Decodable {
+        let code: Int
+        let message: String?
+        let data: T?
+        let result: T?
+
+        enum CodingKeys: String, CodingKey { case code, message, data, result }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            code = try c.decode(Int.self, forKey: .code)
+            message = try? c.decodeIfPresent(String.self, forKey: .message)
+            // data 可能是 null 或与期望类型不同的空值；只有 code == 0 时才关心它能否解出。
+            if code == 0 {
+                data = try c.decodeIfPresent(T.self, forKey: .data)
+                result = data == nil ? try c.decodeIfPresent(T.self, forKey: .result) : nil
+            } else {
+                data = nil
+                result = nil
+            }
+        }
+    }
+}
+
+/// 请求用的 Cookie，移植自 wiliwili `ProgramConfig` 的 cookie 部分。
+///
+/// 上游在启动时生成一个不以 `infoc` 结尾的 32 位十六进制 `buvid3`（获取直播分区等接口需要，否则报 352）。
+/// 登录后的 Cookie 由账号模块写入，并持久化到钥匙串（登录功能接入时实现）。
+actor CookieStore {
+    private var values: [String: String] = [:]
+
+    init() {
+        values["buvid3"] = Self.randomHex(32)
+    }
+
+    /// 登出时清空登录 Cookie，只保留新的 buvid3。
+    func resetToAnonymous() {
+        values = ["buvid3": Self.randomHex(32)]
+    }
+
+    func all() -> [String: String] { values }
+
+    func set(_ newValues: [String: String]) {
+        values.merge(newValues) { _, new in new }
+    }
+
+    func value(_ key: String) -> String? { values[key] }
+
+    /// 对应上游 `ProgramConfig::getCSRF()`。
+    var csrf: String { values["bili_jct"] ?? "" }
+    /// 对应上游 `ProgramConfig::getUserID()`。
+    var userID: String { values["DedeUserID"] ?? "" }
+    /// 对应上游 `ProgramConfig::hasLoginInfo()`。
+    var hasLoginInfo: Bool { !userID.isEmpty && userID != "0" && !csrf.isEmpty }
+
+    func headerValue() -> String {
+        values.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    static func randomHex(_ length: Int) -> String {
+        let digits = Array("0123456789ABCDEF")
+        return String((0..<length).map { _ in digits[Int.random(in: 0..<16)] })
+    }
+}
