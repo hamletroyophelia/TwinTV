@@ -918,7 +918,7 @@ private struct ContentFilterSection: View {
     }
 }
 
-/// 空降助手（B 站本地弹幕与评论识别 + YouTube SponsorBlock 社区数据）。
+/// 空降助手（B 站 Re:BilibiliSponsorBlock 社区节点 + 本地回退，YouTube SponsorBlock 社区数据）。
 private struct SponsorBlockSection: View {
     @AppStorage(SponsorBlock.enabledKey) private var enabled = true
 
@@ -926,7 +926,7 @@ private struct SponsorBlockSection: View {
         Section {
             Toggle(isOn: $enabled) {
                 Text("启用双平台空降助手")
-                Text("B 站通过弹幕与高赞评论本地识别空降点与恰饭片段；YouTube 使用 SponsorBlock（仅发送视频 ID 哈希前 4 位）")
+                Text("B 站使用 Re:BilibiliSponsorBlock 社区空降节点（自动发现与切换，无数据时回退弹幕/评论本地识别）；YouTube 使用 SponsorBlock（均仅发送视频 ID 哈希前 4 位）")
             }
             if enabled {
                 ForEach(SponsorBlock.Category.allCases) { CategoryRow(category: $0) }
@@ -934,7 +934,7 @@ private struct SponsorBlockSection: View {
         } header: {
             Text("空降助手（B 站 & YouTube）")
         } footer: {
-            Text("B 站不依赖外部服务器，自动从当前视频弹幕与置顶/高赞评论聚类提取空降点与广告区间；YouTube 继续使用 SponsorBlock（sponsor.ajay.app），跳过后控制条上均可“撤销”。")
+            Text("B 站自动从社区节点列表选择可用服务并故障切换，无需手动配置服务器；未命中或节点不可用时自动回退至弹幕与高赞评论本地识别。YouTube 使用 SponsorBlock（sponsor.ajay.app），跳过后控制条上均可“撤销”。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

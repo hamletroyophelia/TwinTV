@@ -74,8 +74,8 @@ final class PlayerModel {
     /// 进度条附加信息（分段、高能进度条、预览缩略图、片段标记）。
     private(set) var seekExtras = SeekBarExtras()
     @ObservationIgnored private var skippedClips = Set<Int>()
-    /// 空降助手状态机（B 站与 YouTube 共用）。
-    @ObservationIgnored private var sponsorEngine = SponsorSkipEngine()
+    /// 空降助手状态机与远程/本地回退协调状态。
+    @ObservationIgnored private var sponsorState = BiliSponsorSessionState()
     /// 刚自动跳过的片段（显示“已跳过 · 撤销”提示）。
     private(set) var skipNotice: (title: String, undoTo: Double)?
     @ObservationIgnored private var skipNoticeTask: Task<Void, Never>?
@@ -215,7 +215,7 @@ final class PlayerModel {
         clipRanges = []
         seekExtras = SeekBarExtras()
         skippedClips = []
-        sponsorEngine.reset()
+        sponsorState.reset()
         manualSkip = nil
         sponsorHighlight = nil
         skipNotice = nil
@@ -225,7 +225,8 @@ final class PlayerModel {
         danmakuVersion += 1
         airdropComments = []
         subtitleTracks = []
-        // 弹幕与取流并行；失败不影响播放。
+        // 弹幕、空降助手与取流并行；失败不影响播放。
+        loadSponsorSegments(bvid: request.bvid, cid: cid, token: token)
         trackTask { [weak self] in
             guard let items = try? await BiliAPI.getDanmaku(cid: cid), let self, token == self.generation, !Task.isCancelled else { return }
             self.danmaku = items
@@ -236,7 +237,6 @@ final class PlayerModel {
         // 已下载的视频：直接播本地文件，不取流（弹幕、高能进度条、空降助手仍在线取，失败不影响播放）。
         if let local = DownloadManager.shared.localFile(cid: cid) {
             loadSeekExtras(bvid: request.bvid, cid: cid, token: token)
-            loadSponsorSegments(bvid: request.bvid, cid: cid, token: token)
             startLocal(local.url, qualityName: local.item.qualityName, startTime: startTime, token: token)
             return
         }
@@ -260,7 +260,6 @@ final class PlayerModel {
                 self.clipRanges = playURL.clipInfoList
                 self.seekExtras.chapters = playerInfo.chapters
                 self.loadSeekExtras(bvid: request.bvid, cid: cid, token: token)
-                self.loadSponsorSegments(bvid: request.bvid, cid: cid, token: token)
                 // 长视频（> 18 分钟）自动后台续拉第 4 段及之后的 v2 全量弹幕，保持与 B 站官网一致。
                 let totalSec = Double(playURL.timelength) / 1000.0
                 let totalSegs = max(1, min(20, Int(ceil(totalSec / 360.0))))
@@ -554,34 +553,53 @@ final class PlayerModel {
         }
     }
 
-    /// 注入热门/置顶评论用于本地空降与恰饭区间识别（无需外部服务器）。
+    /// 注入热门/置顶评论用于本地空降与恰饭区间回退识别（仅在远程社区节点无数据时生效）。
     func updateAirdropComments(_ comments: [Comment]) {
         airdropComments = comments
         refreshLocalAirdrop()
     }
 
     private func loadSponsorSegments(bvid: String, cid: UInt64, token: UInt64) {
-        // B 站外部空降服务已停服，直接由弹幕与高赞评论本地聚类识别。
-        refreshLocalAirdrop()
+        guard SponsorBlock.enabled else { return }
+        guard !bvid.isEmpty else {
+            sponsorState.applyRemote(nil)
+            refreshLocalAirdrop()
+            return
+        }
+        trackTask { [weak self] in
+            let remote = await SponsorBlock.bilibiliData(bvid: bvid, cid: cid)
+            guard let self, token == self.generation, !Task.isCancelled else { return }
+            if self.sponsorState.applyRemote(remote) {
+                self.syncSponsorPresentation()
+            } else {
+                self.refreshLocalAirdrop()
+            }
+        }
     }
 
     private func refreshLocalAirdrop(durationOverride: Double? = nil) {
         guard SponsorBlock.enabled else { return }
+        guard sponsorState.remoteResolved, !sponsorState.hasRemoteData else { return }
         guard !danmaku.isEmpty || !airdropComments.isEmpty else { return }
         let dur: Double? = durationOverride ?? (duration > 0 ? duration : nil)
         let data = BiliLocalAirdropDetector.detect(danmaku: danmaku, comments: airdropComments, duration: dur)
-        sponsorEngine.reset(with: data)
-        sponsorHighlight = sponsorEngine.activeHighlight(at: currentTime)
-        seekExtras.segments = data.segments.filter { $0.category.mode != .off }.map {
+        if sponsorState.applyLocalFallback(data) {
+            syncSponsorPresentation()
+        }
+    }
+
+    private func syncSponsorPresentation() {
+        sponsorHighlight = sponsorState.engine.activeHighlight(at: currentTime)
+        seekExtras.segments = sponsorState.engine.segments.filter { $0.category.mode != .off }.map {
             .init(from: $0.from, to: $0.to, color: $0.category.color, title: $0.category.title)
         }
     }
 
     /// 空降助手：进入“自动跳过”片段时跳到片段末尾并提示（可撤销）；“显示按钮”片段里提供手动跳过。每段只自动跳一次。
     private func skipSponsorIfNeeded() {
-        let nextHighlight = sponsorEngine.activeHighlight(at: currentTime)
+        let nextHighlight = sponsorState.engine.activeHighlight(at: currentTime)
         if nextHighlight != sponsorHighlight { sponsorHighlight = nextHighlight }
-        switch sponsorEngine.evaluate(at: currentTime) {
+        switch sponsorState.engine.evaluate(at: currentTime) {
         case .autoSkip(let seg):
             let from = currentTime
             manualSkip = nil
@@ -597,7 +615,7 @@ final class PlayerModel {
     /// 手动跳过当前片段。
     func skipCurrentSegment() {
         guard let seg = manualSkip else { return }
-        sponsorEngine.markHandled(seg)
+        sponsorState.engine.markHandled(seg)
         manualSkip = nil
         let from = currentTime
         seek(to: seg.to)
