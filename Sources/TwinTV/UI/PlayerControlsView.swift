@@ -1126,13 +1126,22 @@ private struct PlayerGlassModifier<S: InsettableShape>: ViewModifier {
                         shape.fill(TwinTheme.scrim)
                         shape.fill(TwinFinish.sheen(hovered ? 0.20 : 0.14, reach: 0.55))
                     }
+                    .allowsHitTesting(false)
                 }
                 .overlay(
                     shape.strokeBorder(
                         TwinFinish.rim(top: hovered ? 0.42 : 0.32, bottom: hovered ? 0.12 : 0.06),
-                        lineWidth: 0.75))
+                        lineWidth: 0.75)
+                        .allowsHitTesting(false))
+                .environment(\.colorScheme, .dark)
         } else {
-            content.twinSpecularGlass(in: shape, accent: tint, hovered: hovered)
+            let accent = (tint == TwinTheme.playerGlassTint) ? nil : tint
+            content.twinSpecularGlass(
+                in: shape,
+                accent: accent,
+                hovered: hovered,
+                interactive: interactive,
+                onMedia: true)
         }
     }
 }
@@ -1174,7 +1183,7 @@ struct SpeedMenuButton: View {
                 .foregroundStyle(model.playbackRate == 1 ? TwinTheme.playerForeground : Color.white)
                 .padding(.horizontal, 6)
                 .frame(minWidth: 40, minHeight: 26)
-                .twinHoverPill(accent: TwinTheme.bilibili, active: model.playbackRate != 1)
+                .twinHoverPill(accent: TwinTheme.bilibili, active: model.playbackRate != 1, onMedia: true)
                 .frame(minHeight: 30)
                 .contentShape(Capsule())
         }

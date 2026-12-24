@@ -236,7 +236,7 @@ struct MiniPlayerChrome<Content: View>: View {
             miniButton("xmark", help: "关闭小窗", action: onClose)
         }
         .padding(TwinSpacing.xs)
-        .twinSpecularGlass(in: Capsule(), accent: accent, hovered: visible)
+        .twinSpecularGlass(in: Capsule(), accent: accent, hovered: visible, onMedia: true)
         .padding(TwinSpacing.s)
         .opacity(visible ? 1 : 0)
         .offset(y: visible ? 0 : -5)
@@ -271,7 +271,7 @@ struct MiniPlayerChrome<Content: View>: View {
                 .font(.system(size: TwinFont.Size.caption, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 26, height: 26)
-                .twinHoverPill(accent: accent)
+                .twinHoverPill(accent: accent, onMedia: true)
         }
         .buttonStyle(.twinPress)
         .help(help)

@@ -203,6 +203,7 @@ private final class FloatingPanelContent: NSView {
 
         vibrancyBackdrop.material = .hudWindow
         vibrancyBackdrop.blendingMode = .behindWindow
+        vibrancyBackdrop.appearance = NSAppearance(named: .darkAqua)
         vibrancyBackdrop.state = .active
         vibrancyBackdrop.frame = bounds
         vibrancyBackdrop.autoresizingMask = [.width, .height]
@@ -314,7 +315,7 @@ private struct FloatingPanelControls: View {
                 panelButton("xmark", help: "关闭", action: onClose)
             }
             .padding(TwinSpacing.xs)
-            .twinSpecularGlass(in: Capsule(), accent: accent, hovered: state.isHovered)
+            .twinSpecularGlass(in: Capsule(), accent: accent, hovered: state.isHovered, onMedia: true)
         }
         .padding(.horizontal, TwinSpacing.s)
         .padding(.vertical, TwinSpacing.s)
@@ -337,7 +338,7 @@ private struct FloatingPanelControls: View {
                 .font(.system(size: TwinFont.Size.caption, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 26, height: 26)
-                .twinHoverPill(accent: accent)
+                .twinHoverPill(accent: accent, onMedia: true)
         }
         .buttonStyle(.twinPress)
         .help(help)

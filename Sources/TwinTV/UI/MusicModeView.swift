@@ -62,6 +62,7 @@ struct MusicModeView: View {
             }
         }
         .foregroundStyle(.white)
+        .environment(\.colorScheme, .dark)
         .task(id: "\(title)|\(subtitleTracks.count)|\(externalBilingualDoc?.lines.count ?? 0)") {
             await loadBestLyrics()
         }
@@ -165,7 +166,7 @@ struct MusicModeView: View {
             }
             .frame(width: 300, height: 300)
             .clipShape(coverShape)
-            .twinSpecularGlass(in: coverShape, accent: accent, hovered: isHoveringCover)
+            .twinSpecularGlass(in: coverShape, accent: accent, hovered: isHoveringCover, onMedia: true)
             .scaleEffect(coverScale)
             .shadow(
                 color: .black.opacity(isPlaying ? 0.44 : 0.24),
@@ -369,7 +370,7 @@ struct MusicModeView: View {
             }
         }
         .padding(TwinSpacing.l)
-        .twinSpecularGlass(in: panelShape, accent: accent)
+        .twinSpecularGlass(in: panelShape, accent: accent, onMedia: true)
     }
 
     private var lyricsToolbar: some View {
@@ -591,7 +592,7 @@ struct MusicModeView: View {
             .padding(.horizontal, TwinSpacing.m)
             .padding(.vertical, TwinSpacing.sPlus)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .twinHoverPill(accent: accent, active: isHovered)
+            .twinHoverPill(accent: accent, active: isHovered, onMedia: true)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

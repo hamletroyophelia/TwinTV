@@ -150,7 +150,8 @@ struct MusicTabView: View {
                                 .clipShape(RoundedRectangle(cornerRadius: TwinRadius.control, style: .continuous))
                                 .twinSpecularGlass(
                                     in: RoundedRectangle(cornerRadius: TwinRadius.control, style: .continuous),
-                                    accent: heroAccent
+                                    accent: heroAccent,
+                                    onMedia: true
                                 )
                         }
                         VStack(alignment: .leading, spacing: TwinSpacing.xs) {
@@ -183,13 +184,13 @@ struct MusicTabView: View {
                                 .frame(width: 32, height: 32)
                         }
                         .buttonStyle(.twinPress)
-                        .twinSpecularGlass(in: Circle(), accent: heroAccent)
+                        .twinSpecularGlass(in: Circle(), accent: heroAccent, onMedia: true)
                         .help("刷新音乐推荐")
                     }
                     .padding(TwinSpacing.l)
                 }
                 .clipShape(bannerShape)
-                .twinSpecularGlass(in: bannerShape, accent: heroAccent)
+                .twinSpecularGlass(in: bannerShape, accent: heroAccent, onMedia: true)
                 .twinShadow(.card)
 
                 if searching {
@@ -437,7 +438,7 @@ struct MusicTabView: View {
                                     .padding(.horizontal, TwinSpacing.s)
                                     .padding(.vertical, TwinSpacing.xs)
                                     .frame(maxWidth: .infinity, alignment: .leading)
-                                    .twinHoverPill(accent: TwinTheme.bilibili)
+                                    .twinHoverPill(accent: TwinTheme.bilibili, onMedia: true)
                                 }
                                 Spacer().frame(height: TwinSpacing.l)
                             }
@@ -462,7 +463,7 @@ struct MusicTabView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipShape(previewShape)
-            .twinSpecularGlass(in: previewShape, accent: hasLyricsDoc ? TwinTheme.bilibili : nil)
+            .twinSpecularGlass(in: previewShape, accent: hasLyricsDoc ? TwinTheme.bilibili : nil, onMedia: hasLyricsDoc)
         }
         .padding(.horizontal, TwinSpacing.page)
         .padding(.vertical, TwinSpacing.m)

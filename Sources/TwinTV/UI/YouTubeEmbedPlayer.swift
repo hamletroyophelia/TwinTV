@@ -1757,7 +1757,7 @@ private struct YouTubeControlPanel: View {
             .foregroundStyle(TwinTheme.playerForeground)
             .padding(.horizontal, TwinSpacing.s)
             .frame(height: 26)
-            .twinHoverPill(accent: TwinTheme.youtube, active: active)
+            .twinHoverPill(accent: TwinTheme.youtube, active: active, onMedia: true)
             .contentShape(Capsule())
     }
 
