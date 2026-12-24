@@ -114,44 +114,83 @@ struct MusicTabView: View {
         }
     }
 
+    private var heroAccent: Color {
+        sourceFilter == .youtube ? TwinTheme.youtube : TwinTheme.bilibili
+    }
+
+    private var featuredCoverURL: URL? {
+        queue.items.first?.cover ?? combinedItems.first?.cover
+    }
+
     private var discoverBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: TwinSpacing.l) {
-                // 顶部音乐横幅与来源切换
-                HStack(spacing: TwinSpacing.m) {
-                    VStack(alignment: .leading, spacing: TwinSpacing.xs) {
-                        Label("双台音乐空间", systemImage: "music.note.list")
-                            .font(TwinFont.videoTitle)
-                        Text("点击任意曲目直接进入「听歌模式 · 同步双语歌词」，支持 B 站纯音频省流与本地 .lrc 导入")
-                            .font(TwinFont.small)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    HStack(spacing: 6) {
-                        ForEach(SourceFilter.allCases) { f in
-                            TwinChip(
-                                title: f.rawValue,
-                                selected: sourceFilter == f,
-                                accent: f == .youtube ? TwinTheme.youtube : TwinTheme.bilibili
-                            ) {
-                                sourceFilter = f
+                // 顶部动态流光音乐横幅与来源切换
+                let bannerShape = RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous)
+                ZStack {
+                    FluidAmbientBackground(
+                        coverURL: featuredCoverURL,
+                        accent: heroAccent,
+                        isPlaying: true
+                    )
+                    LinearGradient(
+                        colors: [
+                            Color.black.opacity(0.36),
+                            Color.black.opacity(0.56),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+
+                    HStack(spacing: TwinSpacing.m) {
+                        if let coverURL = featuredCoverURL {
+                            RemoteImage(url: coverURL, width: 140)
+                                .scaledToFill()
+                                .frame(width: 52, height: 52)
+                                .clipShape(RoundedRectangle(cornerRadius: TwinRadius.control, style: .continuous))
+                                .twinSpecularGlass(
+                                    in: RoundedRectangle(cornerRadius: TwinRadius.control, style: .continuous),
+                                    accent: heroAccent
+                                )
+                        }
+                        VStack(alignment: .leading, spacing: TwinSpacing.xs) {
+                            Label("双台音乐空间", systemImage: "music.note.list")
+                                .font(TwinFont.videoTitle)
+                                .foregroundStyle(.white)
+                            Text("点击任意曲目直接进入「听歌模式 · 同步双语歌词」，支持 B 站纯音频省流与本地 .lrc 导入")
+                                .font(TwinFont.small)
+                                .foregroundStyle(Color.white.opacity(0.78))
+                        }
+                        Spacer()
+                        HStack(spacing: 6) {
+                            ForEach(SourceFilter.allCases) { f in
+                                TwinChip(
+                                    title: f.rawValue,
+                                    selected: sourceFilter == f,
+                                    accent: f == .youtube ? TwinTheme.youtube : TwinTheme.bilibili
+                                ) {
+                                    sourceFilter = f
+                                }
                             }
                         }
+                        Button {
+                            if bilibiliOn { biliMusic.requestData(refresh: true) }
+                            if youtubeOn { ytMusic.requestData(refresh: true) }
+                        } label: {
+                            Image(systemName: "arrow.clockwise")
+                                .font(TwinFont.body)
+                                .foregroundStyle(.white)
+                                .frame(width: 32, height: 32)
+                        }
+                        .buttonStyle(.twinPress)
+                        .twinSpecularGlass(in: Circle(), accent: heroAccent)
+                        .help("刷新音乐推荐")
                     }
-                    Button {
-                        if bilibiliOn { biliMusic.requestData(refresh: true) }
-                        if youtubeOn { ytMusic.requestData(refresh: true) }
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(TwinFont.body)
-                            .frame(width: 32, height: 32)
-                    }
-                    .buttonStyle(.twinPress)
-                    .twinGlass(in: Circle(), interactive: true)
-                    .help("刷新音乐推荐")
+                    .padding(TwinSpacing.l)
                 }
-                .padding(TwinSpacing.l)
-                .twinSurface(radius: TwinRadius.panel, border: false)
+                .clipShape(bannerShape)
+                .twinSpecularGlass(in: bannerShape, accent: heroAccent)
+                .twinShadow(.card)
 
                 if searching {
                     ProgressView("正在双平台检索歌曲…")
@@ -334,50 +373,96 @@ struct MusicTabView: View {
             }
             .frame(width: 340)
 
-            VStack(alignment: .leading, spacing: TwinSpacing.m) {
-                if let doc = selectedLyricsDoc, !doc.isEmpty {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(doc.title.isEmpty ? "歌词预览" : doc.title).font(TwinFont.sectionTitle)
-                            if !doc.artist.isEmpty {
-                                Text(doc.artist).font(TwinFont.meta).foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer()
-                        Text(doc.isSynced ? "已含时间轴（\(doc.lines.count) 行）" : "纯文本歌词")
-                            .font(TwinFont.meta).foregroundStyle(.secondary)
-                    }
-                    Divider()
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: TwinSpacing.sPlus) {
-                            ForEach(doc.lines) { line in
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(alignment: .firstTextBaseline, spacing: TwinSpacing.s) {
-                                        if doc.isSynced {
-                                            Text(TwinFormat.sec2Time(Int(line.time)))
-                                                .font(.system(size: TwinFont.Size.caption, design: .monospaced))
-                                                .foregroundStyle(.secondary)
-                                                .frame(width: 44, alignment: .leading)
-                                        }
-                                        Text(line.text).font(TwinFont.body)
-                                    }
-                                    if let trans = line.translation, !trans.isEmpty {
-                                        Text(trans)
-                                            .font(TwinFont.small)
-                                            .foregroundStyle(.secondary)
-                                            .padding(.leading, doc.isSynced ? 52 : 0)
-                                    }
+            let previewShape = RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous)
+            let hasLyricsDoc = selectedLyricsDoc.map { !$0.isEmpty } ?? false
+            ZStack {
+                if hasLyricsDoc {
+                    FluidAmbientBackground(
+                        coverURL: featuredCoverURL,
+                        accent: TwinTheme.bilibili,
+                        isPlaying: false
+                    )
+                    LinearGradient(
+                        colors: [Color.black.opacity(0.45), Color.black.opacity(0.68)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                }
+
+                VStack(alignment: .leading, spacing: TwinSpacing.m) {
+                    if let doc = selectedLyricsDoc, !doc.isEmpty {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(doc.title.isEmpty ? "歌词预览" : doc.title)
+                                    .font(TwinFont.sectionTitle)
+                                    .foregroundStyle(.white)
+                                if !doc.artist.isEmpty {
+                                    Text(doc.artist)
+                                        .font(TwinFont.meta)
+                                        .foregroundStyle(Color.white.opacity(0.72))
                                 }
                             }
+                            Spacer()
+                            Text(doc.isSynced ? "已含时间轴（\(doc.lines.count) 行）" : "纯文本歌词")
+                                .font(TwinFont.meta)
+                                .foregroundStyle(Color.white.opacity(0.78))
+                                .padding(.horizontal, TwinSpacing.s)
+                                .frame(height: 22)
+                                .twinCapsule(.onMedia)
                         }
+                        Divider().overlay(Color.white.opacity(0.14))
+                        ScrollView(showsIndicators: false) {
+                            LazyVStack(alignment: .leading, spacing: TwinSpacing.s) {
+                                Spacer().frame(height: TwinSpacing.s)
+                                ForEach(doc.lines) { line in
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(alignment: .firstTextBaseline, spacing: TwinSpacing.s) {
+                                            if doc.isSynced {
+                                                Text(TwinFormat.sec2Time(Int(line.time)))
+                                                    .font(.system(size: TwinFont.Size.caption, design: .monospaced))
+                                                    .foregroundStyle(Color.white.opacity(0.55))
+                                                    .frame(width: 44, alignment: .leading)
+                                            }
+                                            Text(line.text)
+                                                .font(TwinFont.body)
+                                                .foregroundStyle(.white)
+                                        }
+                                        if let trans = line.translation, !trans.isEmpty {
+                                            Text(trans)
+                                                .font(TwinFont.small)
+                                                .foregroundStyle(Color.white.opacity(0.70))
+                                                .padding(.leading, doc.isSynced ? 52 : 0)
+                                        }
+                                    }
+                                    .padding(.horizontal, TwinSpacing.s)
+                                    .padding(.vertical, TwinSpacing.xs)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .twinHoverPill(accent: TwinTheme.bilibili)
+                                }
+                                Spacer().frame(height: TwinSpacing.l)
+                            }
+                        }
+                        .mask(
+                            LinearGradient(
+                                stops: [
+                                    .init(color: .clear, location: 0.0),
+                                    .init(color: .black, location: 0.06),
+                                    .init(color: .black, location: 0.90),
+                                    .init(color: .clear, location: 1.0),
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                    } else {
+                        TwinEmptyState(systemImage: "music.quarternote.3", message: "在左侧选择一首歌曲预览同步歌词")
                     }
-                } else {
-                    TwinEmptyState(systemImage: "music.quarternote.3", message: "在左侧选择一首歌曲预览同步歌词")
                 }
+                .padding(TwinSpacing.l)
             }
-            .padding(TwinSpacing.l)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .twinSurface(radius: TwinRadius.panel, border: false)
+            .clipShape(previewShape)
+            .twinSpecularGlass(in: previewShape, accent: hasLyricsDoc ? TwinTheme.bilibili : nil)
         }
         .padding(.horizontal, TwinSpacing.page)
         .padding(.vertical, TwinSpacing.m)

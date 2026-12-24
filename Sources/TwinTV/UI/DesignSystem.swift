@@ -431,6 +431,10 @@ enum TwinMotion {
     static let pop = Animation.spring(response: 0.3, dampingFraction: 0.8)
     /// 聊天 / 弹幕列表新消息进入与滚动。
     static let chat = Animation.easeOut(duration: 0.22)
+    /// 歌词滚动与焦点切换（Apple Music 风格柔和弹簧）。
+    static let lyricSpring = Animation.spring(response: 0.48, dampingFraction: 0.86)
+    /// 浮动 OSD 控制条与面板显隐。
+    static let osdReveal = Animation.spring(response: 0.24, dampingFraction: 0.88)
     /// 控制条复位等 AppKit 布局动画的时长（与 quick 一致）。
     static let quickDuration: TimeInterval = 0.22
 

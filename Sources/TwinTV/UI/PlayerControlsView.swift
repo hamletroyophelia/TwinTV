@@ -24,6 +24,7 @@ struct PlayerControlsView: View {
     @State private var seekPreview: SeekPreviewState?
     @State private var thumbVersion = 0
     @State private var lastThumb: CGImage?
+    @State private var hoveringDock = false
 
     var body: some View { content.chromeScaled(chromeScale) }
 
@@ -72,8 +73,11 @@ struct PlayerControlsView: View {
         .playerGlass(
             in: RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous),
             interactive: true,
-            tint: TwinTheme.playerGlassTint)
+            tint: TwinTheme.playerGlassTint,
+            hovered: hoveringDock)
         .twinShadow(.overlay)
+        .onHover { hoveringDock = $0 }
+        .animation(TwinMotion.osdReveal, value: hoveringDock)
         .overlay(alignment: .topTrailing) {
             if let notice = model.notice {
                 Text(notice)
@@ -393,6 +397,7 @@ struct PlayerTopBar: View {
     var maxTitleWidth: CGFloat = 420
     /// 内嵌播放器里随播放器宽度缩小（不放大）；全屏不缩放。
     var chromeScale: ChromeScale? = nil
+    @State private var hovering = false
 
     var body: some View { content.chromeScaled(chromeScale) }
 
@@ -418,6 +423,7 @@ struct PlayerNetworkBadge: View {
     let model: PlaybackControlsModel
     /// 内嵌播放器里随播放器宽度缩小（不放大）；全屏不缩放。
     var chromeScale: ChromeScale? = nil
+    @State private var hovering = false
 
     var body: some View { content.chromeScaled(chromeScale) }
 
@@ -446,6 +452,7 @@ struct PlayerTopLeadingControls: View {
     let onPictureInPicture: () -> Void
     /// 内嵌播放器里随播放器宽度缩小（不放大）；全屏不缩放。
     var chromeScale: ChromeScale? = nil
+    @State private var hovering = false
 
     var body: some View { content.chromeScaled(chromeScale) }
 
@@ -480,8 +487,11 @@ struct PlayerTopLeadingControls: View {
         .playerGlass(
             in: Capsule(),
             interactive: true,
-            tint: TwinTheme.playerGlassTint)
+            tint: TwinTheme.playerGlassTint,
+            hovered: hovering)
         .twinShadow(.floating)
+        .onHover { hovering = $0 }
+        .animation(TwinMotion.osdReveal, value: hovering)
     }
 
     private func topButton(_ image: String, help: String, action: @escaping () -> Void) -> some View {
@@ -507,6 +517,7 @@ struct PlayerUtilityBar: View {
     var chromeScale: ChromeScale? = nil
     @State private var showPanel = false
     @State private var showGIFPopover = false
+    @State private var hovering = false
 
     var body: some View { content.chromeScaled(chromeScale) }
 
@@ -537,10 +548,13 @@ struct PlayerUtilityBar: View {
         .padding(TwinSpacing.xs)
         .foregroundStyle(TwinTheme.playerForeground)
         .playerGlass(
-            in: RoundedRectangle(cornerRadius: TwinRadius.card),
+            in: RoundedRectangle(cornerRadius: TwinRadius.card, style: .continuous),
             interactive: true,
-            tint: TwinTheme.playerGlassTint)
+            tint: TwinTheme.playerGlassTint,
+            hovered: hovering)
         .twinShadow(.floating)
+        .onHover { hovering = $0 }
+        .animation(TwinMotion.osdReveal, value: hovering)
     }
 
     private var gifButton: some View {
@@ -1084,17 +1098,23 @@ final class PlayerHDRState {
 }
 
 extension View {
-    /// 播放器控件的底板：平时用液态玻璃；播放 HDR 时改用不采样背景的半透明深色底。
+    /// 播放器控件的底板：平时用高光液态玻璃；播放 HDR 时改用不采样背景的半透明深色底。
     /// 玻璃效果要对下面的画面做模糊采样，系统会把整块 HDR 画面按 SDR 合成并截断高光，导致画面发白过曝。
-    func playerGlass(in shape: some Shape, interactive: Bool = false, tint: Color? = nil) -> some View {
-        modifier(PlayerGlassModifier(shape: AnyShape(shape), interactive: interactive, tint: tint))
+    func playerGlass<S: InsettableShape>(
+        in shape: S,
+        interactive: Bool = false,
+        tint: Color? = nil,
+        hovered: Bool = false
+    ) -> some View {
+        modifier(PlayerGlassModifier(shape: shape, interactive: interactive, tint: tint, hovered: hovered))
     }
 }
 
-private struct PlayerGlassModifier: ViewModifier {
-    let shape: AnyShape
+private struct PlayerGlassModifier<S: InsettableShape>: ViewModifier {
+    let shape: S
     let interactive: Bool
     let tint: Color?
+    let hovered: Bool
     @State private var hdr = PlayerHDRState.shared
 
     func body(content: Content) -> some View {
@@ -1104,12 +1124,15 @@ private struct PlayerGlassModifier: ViewModifier {
                 .background {
                     ZStack {
                         shape.fill(TwinTheme.scrim)
-                        shape.fill(TwinFinish.sheen(0.14, reach: 0.55))
+                        shape.fill(TwinFinish.sheen(hovered ? 0.20 : 0.14, reach: 0.55))
                     }
                 }
-                .overlay(shape.stroke(TwinFinish.rim(top: 0.32, bottom: 0.06), lineWidth: 0.6))
+                .overlay(
+                    shape.strokeBorder(
+                        TwinFinish.rim(top: hovered ? 0.42 : 0.32, bottom: hovered ? 0.12 : 0.06),
+                        lineWidth: 0.75))
         } else {
-            content.twinGlass(in: shape, interactive: interactive, tint: tint)
+            content.twinSpecularGlass(in: shape, accent: tint, hovered: hovered)
         }
     }
 }
@@ -1151,7 +1174,7 @@ struct SpeedMenuButton: View {
                 .foregroundStyle(model.playbackRate == 1 ? TwinTheme.playerForeground : Color.white)
                 .padding(.horizontal, 6)
                 .frame(minWidth: 40, minHeight: 26)
-                .twinCapsule(model.playbackRate == 1 ? .clear : .onMediaAccent(TwinTheme.bilibili))
+                .twinHoverPill(accent: TwinTheme.bilibili, active: model.playbackRate != 1)
                 .frame(minHeight: 30)
                 .contentShape(Capsule())
         }

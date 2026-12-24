@@ -1410,14 +1410,22 @@ struct YouTubePlayerSurface: View {
                         controller: controller, chapters: chapters, mostReplayed: mostReplayed,
                         isLive: isLive, onActivity: touch)
                         .chromeScaled(scale)
-                        .transition(.twinPlayerNotice)
+                        .transition(
+                            .asymmetric(
+                                insertion: .opacity
+                                    .combined(with: .move(edge: .bottom))
+                                    .combined(with: .scale(scale: 0.97, anchor: .bottom)),
+                                removal: .opacity
+                                    .combined(with: .move(edge: .bottom))
+                                    .combined(with: .scale(scale: 0.98, anchor: .bottom))
+                            ))
                 }
             }
             .padding(.horizontal, TwinSpacing.mPlus)
-            .padding(.bottom, inFullScreenWindow ? 28 : 14)
+            .padding(.bottom, inFullScreenWindow ? 28 : TwinSpacing.mPlus)
         }
-        // 与 B 站播放器（PlayerChromeAutoHider）同样的节奏：出现快、隐藏慢。
-        .animation(TwinMotion.chrome(visible: chromeVisible), value: chromeVisible)
+        // IINA 风格平滑浮现/淡出。
+        .animation(TwinMotion.osdReveal, value: chromeVisible)
         .animation(TwinMotion.feedbackIn, value: controller.holdBoost)
         .animation(TwinMotion.feedbackIn, value: showResume)
     }
@@ -1630,6 +1638,7 @@ private struct YouTubeControlPanel: View {
     let onActivity: () -> Void
     @AppStorage(YouTubeDanmakuFeed.enabledKey) private var liveDanmaku = true
     @State private var showSubtitleSettings = false
+    @State private var hoveringDock = false
 
     var body: some View {
         VStack(spacing: TwinSpacing.s) {
@@ -1665,8 +1674,14 @@ private struct YouTubeControlPanel: View {
         .frame(maxWidth: 660)
         .contentShape(RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous))
         .onTapGesture {}  // 面板空白处的点击不落到画面上（不暂停）
-        .playerGlass(in: RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous), interactive: true, tint: TwinTheme.playerGlassTint)
+        .playerGlass(
+            in: RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous),
+            interactive: true,
+            tint: TwinTheme.playerGlassTint,
+            hovered: hoveringDock)
         .twinShadow(.overlay)
+        .onHover { hoveringDock = $0 }
+        .animation(TwinMotion.osdReveal, value: hoveringDock)
         .environment(\.colorScheme, .dark)
     }
 
@@ -1742,7 +1757,7 @@ private struct YouTubeControlPanel: View {
             .foregroundStyle(TwinTheme.playerForeground)
             .padding(.horizontal, TwinSpacing.s)
             .frame(height: 26)
-            .twinCapsule(active ? .onMediaAccent(TwinTheme.youtube) : .onMedia)
+            .twinHoverPill(accent: TwinTheme.youtube, active: active)
             .contentShape(Capsule())
     }
 

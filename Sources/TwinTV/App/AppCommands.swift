@@ -8,6 +8,7 @@ extension Notification.Name {
     static let twinSeekBy = Notification.Name("twintv.seekBy")
     static let twinNavigate = Notification.Name("twintv.navigate")
     static let twinOpenSearch = Notification.Name("twintv.openSearch")
+    static let twinOpenCommandPalette = Notification.Name("twintv.openCommandPalette")
     static let twinOpenURLPrompt = Notification.Name("twintv.openURLPrompt")
     static let twinScreenshot = Notification.Name("twintv.screenshot")
     static let twinToggleGIF = Notification.Name("twintv.toggleGIF")
@@ -108,6 +109,7 @@ struct TwinCommands: Commands {
             Button("播放清单") { navigate("queue") }.keyboardShortcut("l", modifiers: .command)
             Button("下载列表") { navigate("downloads") }.keyboardShortcut("j", modifiers: .command)
             Button("打开链接…") { post(.twinOpenURLPrompt) }.keyboardShortcut("o", modifiers: .command)
+            Button("命令面板") { post(.twinOpenCommandPalette) }.keyboardShortcut("k", modifiers: .command)
             Button("搜索") { post(.twinOpenSearch) }.twinShortcut(.search)
         }
     }

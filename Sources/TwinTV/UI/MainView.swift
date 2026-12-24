@@ -75,6 +75,7 @@ struct MainView: View {
     @State private var visited: Set<Section> = []
     @Namespace private var sidebarPill
     @State private var hoveredItem: Section?
+    @State private var sidebarHovered = false
     /// 正在播放的视频。全屏页盖住窗口；返回后收成角落里的小窗，播放不中断。
     @State private var playing: String?
     @State private var playingYouTube: String?
@@ -87,6 +88,7 @@ struct MainView: View {
     @State private var miniContainer = CGSize.zero
     @State private var startInMusicMode = false
     @State private var searching = false
+    @State private var showCommandPalette = false
     @State private var showOpenLink = false
     @State private var showDownloads = false
     @State private var showQueue = false
@@ -102,16 +104,17 @@ struct MainView: View {
     @State private var ytChannel: YouTubeChannelRoute?
     @AppStorage(GeneralSettings.bilibiliEnabledKey) private var bilibiliOn = true
     @AppStorage(GeneralSettings.youtubeEnabledKey) private var youtubeOn = true
+    @AppStorage(GeneralSettings.glassTintKey) private var glassTintOn = true
 
     private var overlayOpen: Bool {
-        searching || showOpenLink || showDownloads || showQueue
+        searching || showCommandPalette || showOpenLink || showDownloads || showQueue
             || (playing != nil && !miniPlayer) || playingSeason != nil || playingLive != nil
             || (playingYouTube != nil && !miniPlayer) || upSpace != nil || ytChannel != nil
     }
 
     /// 真正盖住播放页的浮层才暂停空格等单键。收成小窗后，下面的搜索和空间页要暂停；全屏播放页自己处理。
     private var shortcutBlockingOverlayOpen: Bool {
-        showOpenLink || ShellLogic.blocksShortcuts(shellSnapshot())
+        showCommandPalette || showOpenLink || ShellLogic.blocksShortcuts(shellSnapshot())
     }
 
     /// 当前栏目所属平台被关掉时，切到另一个平台的首页。
@@ -122,6 +125,67 @@ struct MainView: View {
     }
 
     var body: some View {
+        shellWithPlayerOverlays
+            // 没有单独指定字体的文字（错误提示、空状态等）用正文字号，这样也跟随“文字大小”设置。
+            .font(TwinFont.body)
+            .frame(minWidth: 900, minHeight: 580)
+            .onReceive(NotificationCenter.default.publisher(for: .twinNavigate)) { note in
+                guard let raw = note.object as? String,
+                    let dest = Self.resolveNavigation(raw, bilibiliOn: bilibiliOn, youtubeOn: youtubeOn)
+                else { return }
+                switch dest {
+                case .section(let target): goToSection(target)
+                case .queue: perform(.queue)
+                case .downloads: perform(.downloads)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .twinOpenSearch)) { _ in
+                presentSearch()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .twinOpenCommandPalette)) { _ in
+                showCommandPalette.toggle()
+            }
+            .onExitCommand { dismissFront() }
+            .onReceive(NotificationCenter.default.publisher(for: .twinOpenURLPrompt)) { _ in
+                showOpenLink = true
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .twinToggleMiniPlayer)) { _ in
+                toggleMiniPlayer()
+            }
+            .onOpenURL { url in
+                if let match = LinkRouter.parse(url) { open(match.cardItem) }
+            }
+            .sheet(isPresented: $showOpenLink) {
+                OpenLinkSheet(onOpen: { match in
+                    showOpenLink = false
+                    open(match.cardItem)
+                }, onCancel: { showOpenLink = false })
+            }
+            .onAppear {
+                ensureSectionEnabled()
+                PlaybackMenuState.shared.overlayBlockingShortcuts = shortcutBlockingOverlayOpen
+            }
+            .onChange(of: shortcutBlockingOverlayOpen) { _, blocking in
+                PlaybackMenuState.shared.overlayBlockingShortcuts = blocking
+            }
+            .onChange(of: bilibiliOn) { ensureSectionEnabled() }
+            .onChange(of: youtubeOn) { ensureSectionEnabled() }
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .allowsHitTesting(false)
+                        .onChange(of: proxy.size, initial: true) { _, size in
+                            guard size != miniContainer else { return }
+                            miniContainer = size
+                            guard miniPlayer, size.width > 0, size.height > 0 else { return }
+                            let clamped = MiniPlayerMetrics.clampedOffset(in: size, offset: miniOffset)
+                            if clamped != miniOffset { miniOffset = clamped }
+                        }
+                }
+            }
+    }
+
+    private var shellBase: some View {
         // 内容铺满窗口，侧栏是浮在左侧的玻璃面板；内容区左边让出侧栏宽度。
         ZStack(alignment: .leading) {
             TwinTheme.background.ignoresSafeArea()
@@ -178,169 +242,131 @@ struct MainView: View {
             }
         }
         .animation(TwinMotion.page, value: ytChannel?.id)
-        .overlay {
-            if let bvid = playing {
-                MiniPlayerOverlayLayout(active: miniPlayer, offset: miniVisualOffset) {
-                    VideoDetailView(
-                        bvid: bvid,
-                        isMiniPlayer: miniPlayer,
-                        initialMusicMode: startInMusicMode,
-                        onToggleMiniPlayer: toggleMiniPlayer,
-                        onPopOutStateChange: { popped in
-                            miniPoppedOut = popped
-                            if !popped { setMiniPlayer(false) }
-                        },
-                        onMiniDragChanged: { miniDrag = $0 },
-                        onMiniDragEnded: miniDragEnded,
-                        onOpenVideo: {
-                            // 分 P、合集、相关推荐的连播：小窗继续小窗，播放页继续播放页。
-                            miniDrag = .zero
-                            startInMusicMode = false
-                            playing = $0
-                        },
-                        onMinimize: tuckPlayingIntoMini,
-                        onClose: {
-                            FloatingMiniWindow.shared.dismiss()
-                            miniPoppedOut = false
-                            setMiniPlayer(false)
-                            miniOffset = .zero
-                            miniDrag = .zero
-                            playing = nil
-                        }
-                    )
-                    .id(bvid)
-                    .opacity(miniPoppedOut ? 0 : 1)
-                    .allowsHitTesting(!miniPoppedOut)
-                }
-                .animation(nil, value: miniPlayer)
-                .transition(.twinPage)
-            }
-        }
-        .animation(TwinMotion.page, value: playing)
-        .overlay {
-            if let videoID = playingYouTube {
-                MiniPlayerOverlayLayout(active: miniPlayer, offset: miniVisualOffset) {
-                    YouTubePlayerView(
-                        videoID: videoID,
-                        isMiniPlayer: miniPlayer,
-                        initialMusicMode: startInMusicMode,
-                        onToggleMiniPlayer: toggleMiniPlayer,
-                        onPopOutStateChange: { popped in
-                            miniPoppedOut = popped
-                            if !popped { setMiniPlayer(false) }
-                        },
-                        onMiniDragChanged: { miniDrag = $0 },
-                        onMiniDragEnded: miniDragEnded,
-                        onOpenVideo: {
-                            miniDrag = .zero
-                            startInMusicMode = false
-                            playingYouTube = $0
-                        },
-                        onMinimize: tuckPlayingIntoMini,
-                        onClose: {
-                            FloatingMiniWindow.shared.dismiss()
-                            miniPoppedOut = false
-                            setMiniPlayer(false)
-                            miniOffset = .zero
-                            miniDrag = .zero
-                            playingYouTube = nil
-                        }
-                    )
-                    .id(videoID)
-                    .opacity(miniPoppedOut ? 0 : 1)
-                    .allowsHitTesting(!miniPoppedOut)
-                }
-                .animation(nil, value: miniPlayer)
-                .transition(.twinPage)
-            }
-        }
-        .animation(TwinMotion.page, value: playingYouTube)
-        .overlay {
-            if let season = playingSeason {
-                SeasonDetailView(seasonID: season.id, initialEpID: season.epID, onClose: { playingSeason = nil })
-                    .id("\(season.id)-\(season.epID ?? 0)")
-                    .transition(.twinPage)
-            }
-        }
-        .animation(TwinMotion.page, value: playingSeason?.id)
-        .overlay {
-            if let live = playingLive {
-                LivePlayerView(roomID: live.id, title: live.title, onClose: { playingLive = nil })
-                    .id(live.id)
-                    .transition(.twinPage)
-            }
-        }
-        .animation(TwinMotion.page, value: playingLive?.id)
-        .environment(\.openUpSpace, OpenUpSpaceAction { showUpSpace($0) })
-        .environment(\.openYouTubeChannel, OpenYouTubeChannelAction { showChannel($0) })
-        .environment(\.openImages, OpenImagesAction { urls, index in viewingImages = ImageViewerState(urls: urls, index: index) })
-        .environment(\.miniPlayerRefreshLift, miniPlayerRefreshLift)
-        .overlay {
-            if let images = viewingImages {
-                ImageViewer(state: images) { viewingImages = nil }
-                    .transition(.opacity)
-            }
-        }
-        .animation(TwinMotion.fade, value: viewingImages != nil)
-        .environment(\.openCard, OpenCardAction { item, handoff in
-            // 从直播页打开别的内容：先关掉当前直播，避免两路声音叠在一起。
-            if case .live = item.target {} else { playingLive = nil }
-            open(item, handoff: handoff)
-        })
-        // 没有单独指定字体的文字（错误提示、空状态等）用正文字号，这样也跟随“文字大小”设置。
-        .font(TwinFont.body)
-        .frame(minWidth: 900, minHeight: 580)
-        .onReceive(NotificationCenter.default.publisher(for: .twinNavigate)) { note in
-            guard let raw = note.object as? String,
-                let dest = Self.resolveNavigation(raw, bilibiliOn: bilibiliOn, youtubeOn: youtubeOn)
-            else { return }
-            switch dest {
-            case .section(let target): goToSection(target)
-            case .queue: perform(.queue)
-            case .downloads: perform(.downloads)
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .twinOpenSearch)) { _ in
-            presentSearch()
-        }
-        .onExitCommand { dismissFront() }
-        .onReceive(NotificationCenter.default.publisher(for: .twinOpenURLPrompt)) { _ in
-            showOpenLink = true
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .twinToggleMiniPlayer)) { _ in
-            toggleMiniPlayer()
-        }
-        .onOpenURL { url in
-            if let match = LinkRouter.parse(url) { open(match.cardItem) }
-        }
-        .sheet(isPresented: $showOpenLink) {
-            OpenLinkSheet(onOpen: { match in
-                showOpenLink = false
-                open(match.cardItem)
-            }, onCancel: { showOpenLink = false })
-        }
-        .onAppear {
-            ensureSectionEnabled()
-            PlaybackMenuState.shared.overlayBlockingShortcuts = shortcutBlockingOverlayOpen
-        }
-        .onChange(of: shortcutBlockingOverlayOpen) { _, blocking in
-            PlaybackMenuState.shared.overlayBlockingShortcuts = blocking
-        }
-        .onChange(of: bilibiliOn) { ensureSectionEnabled() }
-        .onChange(of: youtubeOn) { ensureSectionEnabled() }
-        .background {
-            GeometryReader { proxy in
-                Color.clear
-                    .allowsHitTesting(false)
-                    .onChange(of: proxy.size, initial: true) { _, size in
-                        guard size != miniContainer else { return }
-                        miniContainer = size
-                        guard miniPlayer, size.width > 0, size.height > 0 else { return }
-                        let clamped = MiniPlayerMetrics.clampedOffset(in: size, offset: miniOffset)
-                        if clamped != miniOffset { miniOffset = clamped }
+    }
+
+    private var shellWithPlayerOverlays: some View {
+        shellBase
+            .overlay {
+                if let bvid = playing {
+                    MiniPlayerOverlayLayout(active: miniPlayer, offset: miniVisualOffset) {
+                        VideoDetailView(
+                            bvid: bvid,
+                            isMiniPlayer: miniPlayer,
+                            initialMusicMode: startInMusicMode,
+                            onToggleMiniPlayer: toggleMiniPlayer,
+                            onPopOutStateChange: { popped in
+                                miniPoppedOut = popped
+                                if !popped { setMiniPlayer(false) }
+                            },
+                            onMiniDragChanged: { miniDrag = $0 },
+                            onMiniDragEnded: miniDragEnded,
+                            onOpenVideo: {
+                                // 分 P、合集、相关推荐的连播：小窗继续小窗，播放页继续播放页。
+                                miniDrag = .zero
+                                startInMusicMode = false
+                                playing = $0
+                            },
+                            onMinimize: tuckPlayingIntoMini,
+                            onClose: {
+                                FloatingMiniWindow.shared.dismiss()
+                                miniPoppedOut = false
+                                setMiniPlayer(false)
+                                miniOffset = .zero
+                                miniDrag = .zero
+                                playing = nil
+                            }
+                        )
+                        .id(bvid)
+                        .opacity(miniPoppedOut ? 0 : 1)
+                        .allowsHitTesting(!miniPoppedOut)
                     }
+                    .animation(nil, value: miniPlayer)
+                    .transition(.twinPage)
+                }
             }
-        }
+            .animation(TwinMotion.page, value: playing)
+            .overlay {
+                if let videoID = playingYouTube {
+                    MiniPlayerOverlayLayout(active: miniPlayer, offset: miniVisualOffset) {
+                        YouTubePlayerView(
+                            videoID: videoID,
+                            isMiniPlayer: miniPlayer,
+                            initialMusicMode: startInMusicMode,
+                            onToggleMiniPlayer: toggleMiniPlayer,
+                            onPopOutStateChange: { popped in
+                                miniPoppedOut = popped
+                                if !popped { setMiniPlayer(false) }
+                            },
+                            onMiniDragChanged: { miniDrag = $0 },
+                            onMiniDragEnded: miniDragEnded,
+                            onOpenVideo: {
+                                miniDrag = .zero
+                                startInMusicMode = false
+                                playingYouTube = $0
+                            },
+                            onMinimize: tuckPlayingIntoMini,
+                            onClose: {
+                                FloatingMiniWindow.shared.dismiss()
+                                miniPoppedOut = false
+                                setMiniPlayer(false)
+                                miniOffset = .zero
+                                miniDrag = .zero
+                                playingYouTube = nil
+                            }
+                        )
+                        .id(videoID)
+                        .opacity(miniPoppedOut ? 0 : 1)
+                        .allowsHitTesting(!miniPoppedOut)
+                    }
+                    .animation(nil, value: miniPlayer)
+                    .transition(.twinPage)
+                }
+            }
+            .animation(TwinMotion.page, value: playingYouTube)
+            .overlay {
+                if let season = playingSeason {
+                    SeasonDetailView(seasonID: season.id, initialEpID: season.epID, onClose: { playingSeason = nil })
+                        .id("\(season.id)-\(season.epID ?? 0)")
+                        .transition(.twinPage)
+                }
+            }
+            .animation(TwinMotion.page, value: playingSeason?.id)
+            .overlay {
+                if let live = playingLive {
+                    LivePlayerView(roomID: live.id, title: live.title, onClose: { playingLive = nil })
+                        .id(live.id)
+                        .transition(.twinPage)
+                }
+            }
+            .animation(TwinMotion.page, value: playingLive?.id)
+            .environment(\.openUpSpace, OpenUpSpaceAction { showUpSpace($0) })
+            .environment(\.openYouTubeChannel, OpenYouTubeChannelAction { showChannel($0) })
+            .environment(\.openImages, OpenImagesAction { urls, index in viewingImages = ImageViewerState(urls: urls, index: index) })
+            .environment(\.miniPlayerRefreshLift, miniPlayerRefreshLift)
+            .overlay {
+                if let images = viewingImages {
+                    ImageViewer(state: images) { viewingImages = nil }
+                        .transition(.opacity)
+                }
+            }
+            .animation(TwinMotion.fade, value: viewingImages != nil)
+            .overlay {
+                if showCommandPalette {
+                    CommandPaletteView(
+                        accent: section.accent,
+                        bilibiliOn: bilibiliOn,
+                        youtubeOn: youtubeOn,
+                        onExecute: executePaletteAction,
+                        onClose: { showCommandPalette = false })
+                        .transition(.opacity)
+                }
+            }
+            .animation(TwinMotion.osdReveal, value: showCommandPalette)
+            .environment(\.openCard, OpenCardAction { item, handoff in
+                // 从直播页打开别的内容：先关掉当前直播，避免两路声音叠在一起。
+                if case .live = item.target {} else { playingLive = nil }
+                open(item, handoff: handoff)
+            })
     }
 
     private var miniVisualOffset: CGSize {
@@ -410,11 +436,52 @@ struct MainView: View {
 
     /// Esc 只关最上面一层。评论框正在输入时先留给输入框退出焦点。
     private func dismissFront() {
+        if showCommandPalette {
+            showCommandPalette = false
+            return
+        }
         if showOpenLink { return }
         let current = shellSnapshot()
         guard let layer = ShellLogic.front(current) else { return }
         if PlaybackMenuState.shared.typing, layer == .video || layer == .season || layer == .live { return }
         apply(ShellLogic.dismiss(current))
+    }
+
+    private func executePaletteAction(_ action: CommandPaletteView.Action) {
+        switch action {
+        case .section(let target):
+            goToSection(target)
+        case .queue:
+            perform(.queue)
+        case .downloads:
+            perform(.downloads)
+        case .openLink:
+            showOpenLink = true
+        case .settings:
+            openSettings()
+        case .search(let query):
+            recordSearchHistory(query)
+            presentSearch()
+        case .openDirect(let item):
+            open(item)
+        case .playbackNotification(let name):
+            NotificationCenter.default.post(name: name, object: nil)
+        case .appearance(let value):
+            UserDefaults.standard.set(value, forKey: GeneralSettings.appearanceKey)
+            TwinThemeMode.apply(setting: value)
+        }
+    }
+
+    private func recordSearchHistory(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let key = "searchHistory"
+        let existing = (UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode([String].self, from: $0) }) ?? []
+        var updated = existing.filter { $0 != trimmed }
+        updated.insert(trimmed, at: 0)
+        if let encoded = try? JSONEncoder().encode(Array(updated.prefix(20))) {
+            UserDefaults.standard.set(encoded, forKey: key)
+        }
     }
 
     /// 返回、Esc、切栏目、打开搜索 / 下载 / 清单：收成小窗。已经是小窗时不再展开。
@@ -472,6 +539,18 @@ struct MainView: View {
             if bilibiliOn || youtubeOn { sidebarItem(.music) }
             Spacer()
             Button {
+                showCommandPalette = true
+            } label: {
+                Image(systemName: "command")
+                    .font(.system(size: TwinFont.Size.title, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 40, height: 40)
+                    .twinHoverPill(accent: section.accent, active: showCommandPalette)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.twinPress)
+            .twinIconLabel("命令面板（⌘K）")
+            Button {
                 perform(.queue)
             } label: {
                 Image(systemName: playQueue.items.isEmpty ? "list.bullet.rectangle.portrait" : "list.bullet.rectangle.portrait.fill")
@@ -520,7 +599,16 @@ struct MainView: View {
         .padding(.bottom, TwinSpacing.mPlus)
         .frame(width: Self.sidebarWidth)
         .frame(maxHeight: .infinity)
-        .twinTintedGlass(in: RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous), accent: section.accent)
+        .background {
+            TwinVibrancyView(material: .sidebar, blendingMode: .behindWindow)
+                .clipShape(RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous))
+        }
+        .twinSpecularGlass(
+            in: RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous),
+            accent: glassTintOn ? section.accent : nil,
+            hovered: sidebarHovered)
+        .onHover { sidebarHovered = $0 }
+        .animation(TwinMotion.osdReveal, value: sidebarHovered)
         .animation(TwinMotion.standard, value: section.isYouTube)
         // 侧栏整体从红绿灯下方开始：之前面板顶到窗口边，红绿灯压在玻璃的圆角上。
         .padding(.top, TwinSpacing.titleBar)

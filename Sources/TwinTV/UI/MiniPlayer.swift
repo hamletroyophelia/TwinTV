@@ -175,7 +175,12 @@ struct MiniPlayerChrome<Content: View>: View {
     var body: some View {
         content
             .frame(width: MiniPlayerMetrics.width, height: MiniPlayerMetrics.height)
-            .background(Color.black)
+            .background {
+                ZStack {
+                    TwinVibrancyView(material: .hudWindow, blendingMode: .withinWindow)
+                    Color.black.opacity(0.86)
+                }
+            }
             .overlay {
                 MiniInteractionLayer(
                     hasPopOutButton: onPopOut != nil,
@@ -198,9 +203,19 @@ struct MiniPlayerChrome<Content: View>: View {
             .clipShape(RoundedRectangle(cornerRadius: TwinRadius.card, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: TwinRadius.card, style: .continuous)
-                    .stroke(Color.white.opacity(dragging ? 0.42 : 0.18), lineWidth: 1)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(dragging ? 0.62 : (hovering ? 0.44 : 0.24)),
+                                accent.opacity(dragging ? 0.36 : (hovering ? 0.26 : 0.08)),
+                                Color.white.opacity(dragging ? 0.20 : 0.08),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing),
+                        lineWidth: 1)
                     .allowsHitTesting(false))
             .twinShadow(.floating)
+            .animation(TwinMotion.osdReveal, value: dragging)
     }
 
     private var grip: some View {
@@ -212,16 +227,22 @@ struct MiniPlayerChrome<Content: View>: View {
     }
 
     private var controls: some View {
-        HStack(spacing: TwinSpacing.xs) {
+        let visible = hovering && !dragging
+        return HStack(spacing: TwinSpacing.xs) {
             if let onPopOut {
                 miniButton("macwindow.on.rectangle", help: "弹出到应用外独立悬浮窗（可拖到任意位置）", action: onPopOut)
             }
             miniButton("arrow.up.left.and.arrow.down.right", help: "展开视频页（⌘⇧I）", action: onExpand)
             miniButton("xmark", help: "关闭小窗", action: onClose)
         }
+        .padding(TwinSpacing.xs)
+        .twinSpecularGlass(in: Capsule(), accent: accent, hovered: visible)
         .padding(TwinSpacing.s)
-        .opacity(hovering && !dragging ? 1 : 0)
-        .allowsHitTesting(hovering && !dragging)
+        .opacity(visible ? 1 : 0)
+        .offset(y: visible ? 0 : -5)
+        .scaleEffect(visible ? 1 : 0.95, anchor: .topTrailing)
+        .allowsHitTesting(visible)
+        .animation(TwinMotion.osdReveal, value: visible)
     }
 
     private var progressBar: some View {
@@ -250,7 +271,7 @@ struct MiniPlayerChrome<Content: View>: View {
                 .font(.system(size: TwinFont.Size.caption, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 26, height: 26)
-                .twinCapsule(.onMedia)
+                .twinHoverPill(accent: accent)
         }
         .buttonStyle(.twinPress)
         .help(help)
@@ -258,7 +279,7 @@ struct MiniPlayerChrome<Content: View>: View {
 
     private func setHovering(_ on: Bool) {
         guard on != hovering else { return }
-        withAnimation(TwinMotion.quick) { hovering = on }
+        withAnimation(TwinMotion.osdReveal) { hovering = on }
     }
 }
 

@@ -151,21 +151,26 @@ final class FloatingMiniWindow {
     }
 }
 
-/// 独立悬浮小窗的内容容器：圆角裁剪 + 任意区域拖动整个窗口 + 悬停显示顶部操作按钮。
+/// 独立悬浮小窗的悬停状态（由 AppKit tracking area 驱动，SwiftUI 用 `TwinMotion.osdReveal` 呈现浮层控件与高光边框）。
+@MainActor
+@Observable
+private final class FloatingPanelHoverState {
+    var isHovered = false
+}
+
+private final class PassThroughHostingView<Content: View>: NSHostingView<Content> {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// 独立悬浮小窗的内容容器：底层原生毛玻璃 + 圆角裁剪 + 任意区域拖动整个窗口 + 悬停显示顶部玻璃操作条 + 高光玻璃描边。
 @MainActor
 private final class FloatingPanelContent: NSView {
+    private let vibrancyBackdrop: NSVisualEffectView
     private let mediaView: NSView
+    private let borderHost: PassThroughHostingView<FloatingPanelGlassBorder>
     private let controlsHost: NSHostingView<FloatingPanelControls>
     private let dragLayer: FloatingPanelDragView
-    private var hoverVisible = false {
-        didSet {
-            guard hoverVisible != oldValue else { return }
-            NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                controlsHost.animator().alphaValue = hoverVisible ? 1 : 0
-            }
-        }
-    }
+    private let hoverState = FloatingPanelHoverState()
 
     init(
         mediaView: NSView,
@@ -175,11 +180,15 @@ private final class FloatingPanelContent: NSView {
         onDockBack: @escaping () -> Void,
         onClose: @escaping () -> Void
     ) {
+        self.vibrancyBackdrop = NSVisualEffectView()
         self.mediaView = mediaView
+        self.borderHost = PassThroughHostingView(
+            rootView: FloatingPanelGlassBorder(accent: accent, state: hoverState))
         self.controlsHost = NSHostingView(
             rootView: FloatingPanelControls(
                 title: title,
                 accent: accent,
+                state: hoverState,
                 onTogglePlay: onTogglePlay,
                 onDockBack: onDockBack,
                 onClose: onClose))
@@ -188,10 +197,16 @@ private final class FloatingPanelContent: NSView {
 
         wantsLayer = true
         layer?.cornerRadius = TwinRadius.card
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor.black.cgColor
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
-        layer?.borderWidth = 1
+        layer?.backgroundColor = NSColor.clear.cgColor
+
+        vibrancyBackdrop.material = .hudWindow
+        vibrancyBackdrop.blendingMode = .behindWindow
+        vibrancyBackdrop.state = .active
+        vibrancyBackdrop.frame = bounds
+        vibrancyBackdrop.autoresizingMask = [.width, .height]
+        addSubview(vibrancyBackdrop)
 
         mediaView.frame = bounds
         mediaView.autoresizingMask = [.width, .height]
@@ -199,22 +214,49 @@ private final class FloatingPanelContent: NSView {
 
         dragLayer.frame = bounds
         dragLayer.autoresizingMask = [.width, .height]
-        dragLayer.onHover = { [weak self] inside in self?.hoverVisible = inside }
+        dragLayer.onHover = { [weak self] inside in
+            self?.hoverState.isHovered = inside
+        }
         dragLayer.onDoubleClick = onDockBack
         addSubview(dragLayer)
 
         controlsHost.translatesAutoresizingMaskIntoConstraints = false
-        controlsHost.alphaValue = 0
         addSubview(controlsHost)
         NSLayoutConstraint.activate([
             controlsHost.topAnchor.constraint(equalTo: topAnchor),
             controlsHost.leadingAnchor.constraint(equalTo: leadingAnchor),
             controlsHost.trailingAnchor.constraint(equalTo: trailingAnchor),
         ])
+
+        borderHost.frame = bounds
+        borderHost.autoresizingMask = [.width, .height]
+        addSubview(borderHost)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
+}
+
+private struct FloatingPanelGlassBorder: View {
+    let accent: Color
+    let state: FloatingPanelHoverState
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: TwinRadius.card, style: .continuous)
+        shape
+            .strokeBorder(
+                LinearGradient(
+                    colors: [
+                        Color.white.opacity(state.isHovered ? 0.52 : 0.28),
+                        accent.opacity(state.isHovered ? 0.28 : 0.08),
+                        Color.white.opacity(state.isHovered ? 0.16 : 0.08),
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing),
+                lineWidth: 1)
+            .allowsHitTesting(false)
+            .animation(TwinMotion.osdReveal, value: state.isHovered)
+    }
 }
 
 /// 盖在独立悬浮窗口画面上的拖动层：按住任意位置可直接调用 `window.performDrag(with:)` 拖到桌面任何角落，双击收回主窗口。
@@ -251,6 +293,7 @@ private final class FloatingPanelDragView: NSView {
 private struct FloatingPanelControls: View {
     let title: String
     let accent: Color
+    let state: FloatingPanelHoverState
     let onTogglePlay: () -> Void
     let onDockBack: () -> Void
     let onClose: () -> Void
@@ -265,18 +308,27 @@ private struct FloatingPanelControls: View {
                     .shadow(color: .black.opacity(0.6), radius: 2, y: 1)
             }
             Spacer(minLength: 4)
-            panelButton("playpause.fill", help: "播放 / 暂停", action: onTogglePlay)
-            panelButton("arrow.down.right.and.arrow.up.left", help: "回到主窗口", action: onDockBack)
-            panelButton("xmark", help: "关闭", action: onClose)
+            HStack(spacing: TwinSpacing.xs) {
+                panelButton("playpause.fill", help: "播放 / 暂停", action: onTogglePlay)
+                panelButton("arrow.down.right.and.arrow.up.left", help: "回到主窗口", action: onDockBack)
+                panelButton("xmark", help: "关闭", action: onClose)
+            }
+            .padding(TwinSpacing.xs)
+            .twinSpecularGlass(in: Capsule(), accent: accent, hovered: state.isHovered)
         }
         .padding(.horizontal, TwinSpacing.s)
         .padding(.vertical, TwinSpacing.s)
         .background(
             LinearGradient(
-                colors: [Color.black.opacity(0.62), Color.clear],
+                colors: [Color.black.opacity(0.58), Color.clear],
                 startPoint: .top,
                 endPoint: .bottom)
         )
+        .opacity(state.isHovered ? 1 : 0)
+        .offset(y: state.isHovered ? 0 : -6)
+        .scaleEffect(state.isHovered ? 1 : 0.97, anchor: .top)
+        .allowsHitTesting(state.isHovered)
+        .animation(TwinMotion.osdReveal, value: state.isHovered)
     }
 
     private func panelButton(_ icon: String, help: String, action: @escaping () -> Void) -> some View {
@@ -285,7 +337,7 @@ private struct FloatingPanelControls: View {
                 .font(.system(size: TwinFont.Size.caption, weight: .bold))
                 .foregroundStyle(.white)
                 .frame(width: 26, height: 26)
-                .twinCapsule(.onMedia)
+                .twinHoverPill(accent: accent)
         }
         .buttonStyle(.twinPress)
         .help(help)

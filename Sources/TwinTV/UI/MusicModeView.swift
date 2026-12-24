@@ -37,6 +37,10 @@ struct MusicModeView: View {
     @State private var searching = false
     @State private var isDragging = false
     @State private var dragFraction = 0.0
+    @State private var hoveredLineIndex: Int?
+    @State private var isHoveringLyrics = false
+    @State private var isHoveringCover = false
+    @State private var autoScrollPausedUntil: Date = .distantPast
 
     private var activeIndex: Int? {
         document.activeLineIndex(at: currentTime, offset: timeOffset)
@@ -65,22 +69,27 @@ struct MusicModeView: View {
 
     private var ambientBackground: some View {
         ZStack {
-            Color.black
-            if let coverURL {
-                GeometryReader { geo in
-                    RemoteImage(url: coverURL, width: 640)
-                        .scaledToFill()
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .blur(radius: 64)
-                        .saturation(1.25)
-                        .opacity(0.45)
-                        .clipped()
-                }
-            }
+            FluidAmbientBackground(
+                coverURL: coverURL,
+                accent: accent,
+                isPlaying: isPlaying
+            )
+            // 柔和暗角与垂直对比遮罩，保证专辑封面与同步歌词在任意亮色封面上都清晰锐利
+            RadialGradient(
+                colors: [Color.black.opacity(0.16), Color.black.opacity(0.54)],
+                center: .center,
+                startRadius: 120,
+                endRadius: 900
+            )
             LinearGradient(
-                colors: [Color.black.opacity(0.55), Color.black.opacity(0.78)],
+                colors: [
+                    Color.black.opacity(0.32),
+                    Color.black.opacity(0.14),
+                    Color.black.opacity(0.48),
+                ],
                 startPoint: .top,
-                endPoint: .bottom)
+                endPoint: .bottom
+            )
         }
         .ignoresSafeArea()
     }
@@ -139,9 +148,11 @@ struct MusicModeView: View {
         VStack(alignment: .leading, spacing: TwinSpacing.l) {
             Spacer(minLength: 0)
 
-            // 专辑封面卡片
+            // 专辑封面卡片（随播放状态轻微呼吸缩放 + 镜面玻璃高光描边与柔和投影）
+            let coverShape = RoundedRectangle(cornerRadius: TwinRadius.card, style: .continuous)
+            let coverScale: CGFloat = TwinMotion.reduced ? 1.0 : (isPlaying ? (isHoveringCover ? 1.02 : 1.0) : 0.92)
             ZStack {
-                RoundedRectangle(cornerRadius: TwinRadius.card, style: .continuous)
+                coverShape
                     .fill(Color.white.opacity(0.08))
                 if let coverURL {
                     RemoteImage(url: coverURL, width: 680)
@@ -153,10 +164,22 @@ struct MusicModeView: View {
                 }
             }
             .frame(width: 300, height: 300)
-            .clipShape(RoundedRectangle(cornerRadius: TwinRadius.card, style: .continuous))
-            .scaleEffect(isPlaying ? 1.0 : 0.94)
-            .animation(TwinMotion.quick, value: isPlaying)
-            .twinShadow(.floating)
+            .clipShape(coverShape)
+            .twinSpecularGlass(in: coverShape, accent: accent, hovered: isHoveringCover)
+            .scaleEffect(coverScale)
+            .shadow(
+                color: .black.opacity(isPlaying ? 0.44 : 0.24),
+                radius: isPlaying ? 26 : 12,
+                y: isPlaying ? 14 : 6
+            )
+            .shadow(
+                color: accent.opacity(isPlaying ? 0.20 : 0.04),
+                radius: isPlaying ? 32 : 10,
+                y: 0
+            )
+            .onHover { isHoveringCover = $0 }
+            .animation(TwinMotion.reduced ? TwinMotion.fade : TwinMotion.lyricSpring, value: isPlaying)
+            .animation(TwinMotion.hover, value: isHoveringCover)
             .frame(maxWidth: .infinity)
 
             VStack(alignment: .leading, spacing: TwinSpacing.xs) {
@@ -260,7 +283,8 @@ struct MusicModeView: View {
     }
 
     private var rightLyricsColumn: some View {
-        VStack(alignment: .leading, spacing: TwinSpacing.m) {
+        let panelShape = RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous)
+        return VStack(alignment: .leading, spacing: TwinSpacing.m) {
             lyricsToolbar
             if loadingLyrics {
                 VStack(spacing: TwinSpacing.s) {
@@ -294,19 +318,50 @@ struct MusicModeView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView(showsIndicators: false) {
-                        LazyVStack(alignment: .leading, spacing: TwinSpacing.l) {
-                            Spacer().frame(height: 60)
-                            ForEach(document.lines) { line in
-                                lyricRow(line, isActive: activeIndex == line.id)
-                                    .id(line.id)
+                        LazyVStack(alignment: .leading, spacing: TwinSpacing.mPlus) {
+                            Spacer().frame(height: 110)
+                            ForEach(Array(document.lines.enumerated()), id: \.element.id) { index, line in
+                                lyricRow(line, index: index, proxy: proxy)
+                                    .id(index)
                             }
-                            Spacer().frame(height: 120)
+                            Spacer().frame(height: 160)
                         }
                         .padding(.horizontal, TwinSpacing.s)
                     }
+                    .mask(
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: .black, location: 0.10),
+                                .init(color: .black, location: 0.88),
+                                .init(color: .clear, location: 1.0),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .onHover { hovering in
+                        isHoveringLyrics = hovering
+                        if !hovering {
+                            hoveredLineIndex = nil
+                            if let idx = activeIndex, Date() >= autoScrollPausedUntil {
+                                withAnimation(TwinMotion.reduced ? TwinMotion.fade : TwinMotion.lyricSpring) {
+                                    proxy.scrollTo(idx, anchor: .center)
+                                }
+                            }
+                        }
+                    }
+                    .onScrollPhaseChange { _, newPhase in
+                        switch newPhase {
+                        case .interacting, .decelerating:
+                            autoScrollPausedUntil = Date().addingTimeInterval(3.5)
+                        default:
+                            break
+                        }
+                    }
                     .onChange(of: activeIndex) { _, idx in
-                        guard let idx else { return }
-                        withAnimation(.easeInOut(duration: 0.35)) {
+                        guard let idx, !isHoveringLyrics, Date() >= autoScrollPausedUntil else { return }
+                        withAnimation(TwinMotion.reduced ? TwinMotion.fade : TwinMotion.lyricSpring) {
                             proxy.scrollTo(idx, anchor: .center)
                         }
                     }
@@ -314,7 +369,7 @@ struct MusicModeView: View {
             }
         }
         .padding(TwinSpacing.l)
-        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: TwinRadius.card, style: .continuous))
+        .twinSpecularGlass(in: panelShape, accent: accent)
     }
 
     private var lyricsToolbar: some View {
@@ -394,33 +449,164 @@ struct MusicModeView: View {
         }
     }
 
-    private func lyricRow(_ line: LyricLine, isActive: Bool) -> some View {
+    /// 计算单行歌词的播放进度（0...1），用于当前行平滑卡拉 OK 高亮推进。
+    private func lineProgress(for line: LyricLine, at index: Int) -> Double {
+        guard document.isSynced else { return 1.0 }
+        let start = line.time
+        let end: Double = {
+            if let explicitEnd = line.endTime, explicitEnd > start + 0.15 {
+                return explicitEnd
+            }
+            if index + 1 < document.lines.count {
+                let nextTime = document.lines[index + 1].time
+                if nextTime > start + 0.15 { return nextTime }
+            }
+            if duration > start + 0.15 { return duration }
+            return start + 4.0
+        }()
+        let elapsed = (currentTime + timeOffset) - start
+        return min(1.0, max(0.0, elapsed / max(0.25, end - start)))
+    }
+
+    private func lyricRow(_ line: LyricLine, index: Int, proxy: ScrollViewProxy) -> some View {
+        let isActive = activeIndex == index
+        let isHovered = hoveredLineIndex == index
+
+        // 与当前行的距离：非同步纯文本歌词不做景深模糊；同步歌词按距离阶梯计算模糊、透明与缩放
+        let distance: Int? = {
+            guard document.isSynced else { return nil }
+            if let activeIdx = activeIndex {
+                return abs(index - activeIdx)
+            }
+            return index + 1
+        }()
+
+        let baseBlur: CGFloat
+        let baseOpacity: Double
+        let baseScale: CGFloat
+        if let d = distance {
+            switch d {
+            case 0:
+                baseBlur = 0
+                baseOpacity = 1.0
+                baseScale = 1.04
+            case 1:
+                baseBlur = 1.0
+                baseOpacity = 0.62
+                baseScale = 0.98
+            case 2:
+                baseBlur = 2.2
+                baseOpacity = 0.42
+                baseScale = 0.96
+            default:
+                baseBlur = 3.4
+                baseOpacity = 0.28
+                baseScale = 0.95
+            }
+        } else {
+            baseBlur = 0
+            baseOpacity = 0.86
+            baseScale = 1.0
+        }
+
+        // 悬停去模糊：悬停任意非当前行时立即清除景深模糊并提亮，点击直接跳转
+        let effectiveBlur: CGFloat = isHovered ? 0 : baseBlur
+        let effectiveOpacity: Double = isHovered ? (isActive ? 1.0 : 0.92) : baseOpacity
+        let effectiveScale: CGFloat = TwinMotion.reduced ? 1.0 : (isHovered && !isActive ? 1.0 : baseScale)
+
         let primaryText: String? = switch displayMode {
         case .bilingual, .original: line.text
         case .translation: line.translation ?? line.text
         }
         let secondaryText: String? = displayMode == .bilingual ? line.translation : nil
+        let progress = isActive ? lineProgress(for: line, at: index) : 0.0
 
         return Button {
-            if document.isSynced { onSeek(max(0, line.time - timeOffset)) }
+            guard document.isSynced else { return }
+            autoScrollPausedUntil = .distantPast
+            onSeek(max(0, line.time - timeOffset))
+            withAnimation(TwinMotion.reduced ? TwinMotion.fade : TwinMotion.lyricSpring) {
+                proxy.scrollTo(index, anchor: .center)
+            }
         } label: {
-            VStack(alignment: .leading, spacing: TwinSpacing.xs) {
-                if let primaryText {
-                    Text(primaryText)
-                        .font(.system(size: isActive ? 24 : 18, weight: isActive ? .bold : .medium))
-                        .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.45))
+            HStack(alignment: .center, spacing: TwinSpacing.m) {
+                VStack(alignment: .leading, spacing: TwinSpacing.xs) {
+                    if let primaryText {
+                        if isActive && document.isSynced {
+                            // 当前行：饱满亮白 + 卡拉 OK 柔和进度扫光与微弱辉光
+                            Text(primaryText)
+                                .font(.system(size: 26, weight: .bold))
+                                .foregroundStyle(Color.white.opacity(0.76))
+                                .overlay(alignment: .leading) {
+                                    Text(primaryText)
+                                        .font(.system(size: 26, weight: .bold))
+                                        .foregroundStyle(Color.white)
+                                        .shadow(color: Color.white.opacity(0.32), radius: 10, y: 0)
+                                        .mask {
+                                            GeometryReader { geo in
+                                                let fillWidth = max(0, geo.size.width * progress)
+                                                let feather: CGFloat = 28
+                                                HStack(spacing: 0) {
+                                                    Rectangle()
+                                                        .fill(Color.white)
+                                                        .frame(width: fillWidth)
+                                                    LinearGradient(
+                                                        colors: [Color.white, Color.clear],
+                                                        startPoint: .leading,
+                                                        endPoint: .trailing
+                                                    )
+                                                    .frame(width: feather)
+                                                    Spacer(minLength: 0)
+                                                }
+                                            }
+                                        }
+                                }
+                                .shadow(color: accent.opacity(0.24), radius: 14, y: 0)
+                        } else {
+                            Text(primaryText)
+                                .font(.system(size: isActive ? 26 : 19, weight: isActive ? .bold : .semibold))
+                                .foregroundStyle(Color.white)
+                        }
+                    }
+                    if let secondaryText, !secondaryText.isEmpty {
+                        Text(secondaryText)
+                            .font(.system(size: isActive ? 16 : 14, weight: isActive ? .medium : .regular))
+                            .foregroundStyle(Color.white.opacity(isActive ? 0.88 : 0.72))
+                    }
                 }
-                if let secondaryText, !secondaryText.isEmpty {
-                    Text(secondaryText)
-                        .font(.system(size: isActive ? 16 : 14, weight: isActive ? .medium : .regular))
-                        .foregroundStyle(isActive ? Color.white.opacity(0.86) : Color.white.opacity(0.32))
+                .multilineTextAlignment(.leading)
+
+                Spacer(minLength: 0)
+
+                if isHovered && document.isSynced && !isActive {
+                    Text(TwinFormat.sec2Time(Int(max(0, line.time))))
+                        .font(.system(size: TwinFont.Size.caption, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color.white.opacity(0.78))
+                        .padding(.horizontal, TwinSpacing.s)
+                        .frame(height: 22)
+                        .twinCapsule(.onMedia)
+                        .transition(.opacity)
                 }
             }
+            .padding(.horizontal, TwinSpacing.m)
+            .padding(.vertical, TwinSpacing.sPlus)
             .frame(maxWidth: .infinity, alignment: .leading)
+            .twinHoverPill(accent: accent, active: isHovered)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.2), value: isActive)
+        .opacity(effectiveOpacity)
+        .blur(radius: effectiveBlur)
+        .scaleEffect(effectiveScale, anchor: .leading)
+        .onHover { hovering in
+            if hovering {
+                hoveredLineIndex = index
+            } else if hoveredLineIndex == index {
+                hoveredLineIndex = nil
+            }
+        }
+        .animation(TwinMotion.reduced ? TwinMotion.fade : TwinMotion.lyricSpring, value: activeIndex)
+        .animation(TwinMotion.hover, value: isHovered)
     }
 
     private var lyricsSearchPopover: some View {
