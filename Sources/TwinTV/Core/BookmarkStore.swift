@@ -30,11 +30,7 @@ final class BookmarkStore {
 
     init(storageURL: URL) {
         self.fileURL = storageURL
-        if let data = try? Data(contentsOf: storageURL),
-            let decoded = try? JSONDecoder().decode([VideoBookmark].self, from: data)
-        {
-            all = decoded
-        }
+        self.all = AtomicJSONStore.load([VideoBookmark].self, from: storageURL, default: []).value
     }
 
     func bookmarks(for videoKey: String) -> [VideoBookmark] {
@@ -75,11 +71,7 @@ final class BookmarkStore {
         let snapshot = all
         let url = fileURL
         io.async {
-            let dir = url.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            if let data = try? JSONEncoder().encode(snapshot) {
-                try? data.write(to: url, options: .atomic)
-            }
+            try? AtomicJSONStore.save(snapshot, to: url)
         }
     }
 }

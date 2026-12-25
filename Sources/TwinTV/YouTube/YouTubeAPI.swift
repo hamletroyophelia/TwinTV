@@ -71,6 +71,22 @@ struct YouTubeChannelInfo: Sendable, Equatable {
     var isSubscribed = false
 }
 
+/// 频道播单卡片数据（2026 `lockupViewModel` 与旧版 `gridPlaylistRenderer` / `playlistRenderer`）。
+struct YouTubePlaylist: Sendable, Identifiable, Hashable {
+    var id: String
+    var title = ""
+    var cover = ""
+    var videoCountText = ""
+    var updatedText = ""
+    var channelName = ""
+}
+
+/// 一页频道播单与下一页 continuation token。
+struct YouTubePlaylistPage: Sendable {
+    var items: [YouTubePlaylist]
+    var continuation: String?
+}
+
 /// 直播聊天一批：消息与下一次拉取的 continuation、建议等待时间。
 struct YouTubeLiveChatBatch: Sendable {
     var messages: [LiveDanmakuMessage]
@@ -631,6 +647,22 @@ enum YouTubeAPI {
 
     /// 频道的“视频”页（最新上传）。
     static let channelVideosParams = "EgZ2aWRlb3PyBgQKAjoA"
+    /// 频道的“播放列表”页（Playlists tab）。
+    static let channelPlaylistsParams = "EglwbGF5bGlzdHPyBgQKAkIA"
+
+    /// 频道播单列表（支持 continuation 翻页）。
+    static func channelPlaylists(_ channelID: String, continuation: String? = nil) async throws -> YouTubePlaylistPage {
+        let body: [String: Any] = continuation.map { ["continuation": $0] }
+            ?? ["browseId": channelID, "params": channelPlaylistsParams]
+        return parsePlaylistsPage(try await post("browse", body))
+    }
+
+    /// 播单内的视频列表（`browseId: "VL" + playlistID`，支持 continuation 翻页）。
+    static func playlistVideos(_ playlistID: String, continuation: String? = nil) async throws -> YouTubePage {
+        let browseID = playlistID.hasPrefix("VL") ? playlistID : "VL" + playlistID
+        let body: [String: Any] = continuation.map { ["continuation": $0] } ?? ["browseId": browseID]
+        return parsePage(try await post("browse", body))
+    }
 
     // MARK: - 解析（两种卡片格式：旧的 videoRenderer 与新的 lockupViewModel）
 
@@ -642,6 +674,8 @@ enum YouTubeAPI {
             switch key {
             case "videoRenderer", "gridVideoRenderer", "compactVideoRenderer":
                 if let v = parseVideoRenderer(value), seen.insert(v.id).inserted { videos.append(v) }
+            case "playlistVideoRenderer":
+                if let v = parsePlaylistVideoRenderer(value), seen.insert(v.id).inserted { videos.append(v) }
             case "lockupViewModel":
                 if let v = parseLockup(value), seen.insert(v.id).inserted { videos.append(v) }
             default: break
@@ -655,6 +689,128 @@ enum YouTubeAPI {
             notice = parts.isEmpty ? nil : parts.joined(separator: "\n")
         }
         return YouTubePage(videos: videos, continuation: continuation, notice: notice)
+    }
+
+    /// 解析频道播单列表页（兼容 2026 `lockupViewModel` 与旧版 `gridPlaylistRenderer` / `playlistRenderer`）。
+    static func parsePlaylistsPage(_ json: [String: Any]) -> YouTubePlaylistPage {
+        var items: [YouTubePlaylist] = []
+        var seen = Set<String>()
+        walk(json) { key, value in
+            switch key {
+            case "lockupViewModel":
+                if let p = parsePlaylistLockup(value), seen.insert(p.id).inserted { items.append(p) }
+            case "gridPlaylistRenderer", "playlistRenderer":
+                if let p = parseLegacyPlaylistRenderer(value), seen.insert(p.id).inserted { items.append(p) }
+            default: break
+            }
+        }
+        return YouTubePlaylistPage(items: items, continuation: extractFeedContinuation(in: json))
+    }
+
+    private static let playlistLockupTypes: Set<String> = [
+        "LOCKUP_CONTENT_TYPE_PLAYLIST",
+        "LOCKUP_CONTENT_TYPE_SHOW",
+        "LOCKUP_CONTENT_TYPE_PODCAST",
+    ]
+
+    private static let ignoredPlaylistMetaLabels: Set<String> = [
+        "查看完整播放列表", "view full playlist", "播放列表", "playlist",
+    ]
+
+    private static func parsePlaylistLockup(_ r: [String: Any]) -> YouTubePlaylist? {
+        let contentType = (r["contentType"] as? String) ?? ""
+        let explicitPlaylistID = r["playlistId"] as? String
+        guard playlistLockupTypes.contains(contentType) || explicitPlaylistID != nil else {
+            return nil
+        }
+        let id = explicitPlaylistID ?? (r["contentId"] as? String) ?? ""
+        guard !id.isEmpty else { return nil }
+
+        let meta = ((r["metadata"] as? [String: Any])?["lockupMetadataViewModel"] as? [String: Any]) ?? [:]
+        let title = text(meta["title"])
+        let cover = bestImageURL(in: r["contentImage"] ?? [:])
+
+        var videoCountText = ""
+        walk(r["contentImage"] ?? [:]) { key, value in
+            if videoCountText.isEmpty, key == "thumbnailBadgeViewModel" {
+                let badge = text(value["text"])
+                if !badge.isEmpty { videoCountText = badge }
+            }
+        }
+
+        var updatedText = ""
+        var channelName = ""
+        walk(meta["metadata"] ?? [:]) { key, value in
+            guard key == "metadataRows", let rows = value["__array"] as? [[String: Any]] else { return }
+            for row in rows {
+                for part in row["metadataParts"] as? [[String: Any]] ?? [] {
+                    let raw = text(part["text"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !raw.isEmpty else { continue }
+                    let lower = raw.lowercased()
+                    if ignoredPlaylistMetaLabels.contains(lower) { continue }
+                    if lower.contains("更新") || lower.contains("updated") || lower.contains("ago") || lower.hasSuffix("前") {
+                        if updatedText.isEmpty { updatedText = raw }
+                    } else if channelName.isEmpty {
+                        channelName = raw
+                    } else if updatedText.isEmpty {
+                        updatedText = raw
+                    }
+                }
+            }
+        }
+
+        return YouTubePlaylist(
+            id: id,
+            title: title,
+            cover: cover,
+            videoCountText: videoCountText,
+            updatedText: updatedText,
+            channelName: channelName
+        )
+    }
+
+    private static func parseLegacyPlaylistRenderer(_ r: [String: Any]) -> YouTubePlaylist? {
+        guard let id = r["playlistId"] as? String, !id.isEmpty else { return nil }
+        let title = text(r["title"])
+        var cover = thumbnail(r["thumbnail"])
+        if cover.isEmpty, let thumbs = r["thumbnails"] as? [[String: Any]], let firstThumb = thumbs.first {
+            cover = thumbnail(firstThumb)
+        }
+        var countText = text(r["videoCountShortText"])
+        if countText.isEmpty { countText = text(r["videoCountText"]) }
+        if countText.isEmpty, let rawCount = r["videoCount"] as? String, !rawCount.isEmpty {
+            countText = "\(rawCount) 个视频"
+        }
+        let updatedText = text(r["publishedTimeText"])
+        let channelName = text(r["shortBylineText"]).isEmpty ? text(r["longBylineText"]) : text(r["shortBylineText"])
+        return YouTubePlaylist(
+            id: id,
+            title: title,
+            cover: cover,
+            videoCountText: countText,
+            updatedText: updatedText,
+            channelName: channelName
+        )
+    }
+
+    private static func parsePlaylistVideoRenderer(_ r: [String: Any]) -> YouTubeVideo? {
+        guard let id = r["videoId"] as? String, !id.isEmpty else { return nil }
+        var v = YouTubeVideo(id: id)
+        v.title = text(r["title"])
+        v.channel = text(r["shortBylineText"]).isEmpty ? text(r["longBylineText"]) : text(r["shortBylineText"])
+        v.channelID = browseID(
+            (r["shortBylineText"] as? [String: Any]).flatMap { (($0["runs"] as? [[String: Any]])?.first)?["navigationEndpoint"] }
+        )
+        v.thumbnail = thumbnail(r["thumbnail"])
+        v.duration = text(r["lengthText"])
+        if let runs = (r["videoInfo"] as? [String: Any])?["runs"] as? [[String: Any]] {
+            let parts = runs.compactMap { ($0["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty && $0 != "•" && $0 != "·" }
+            if let first = parts.first { v.views = first }
+            if parts.count > 1 { v.published = parts.dropFirst().joined(separator: " · ") }
+        }
+        v.isLive = v.duration.isEmpty && (r["badges"] as? [[String: Any]])?.isEmpty == false
+        return v
     }
 
     private static let ignoredContinuationKeys: Set<String> = [

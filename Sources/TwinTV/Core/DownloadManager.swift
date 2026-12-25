@@ -83,6 +83,7 @@ final class DownloadManager {
     @ObservationIgnored private let storeURL: URL
     @ObservationIgnored private let partialDirectoryURL: URL
     @ObservationIgnored private let executor: Executor
+    @ObservationIgnored private let io = DispatchQueue(label: "com.wiliwili.mac.downloads.io", qos: .utility)
 
     var activeCount: Int { items.filter { $0.state == .queued || $0.state == .downloading || $0.state == .merging }.count }
 
@@ -130,9 +131,8 @@ final class DownloadManager {
         self.executor = executor ?? { item, onProgress, onStage in
             try await Self.run(item, onProgress: onProgress, onStage: onStage)
         }
-        if let data = try? Data(contentsOf: resolvedStore),
-            let list = try? JSONDecoder().decode([DownloadItem].self, from: data)
-        {
+        let list = AtomicJSONStore.load([DownloadItem].self, from: resolvedStore, default: []).value
+        if !list.isEmpty {
             items = list.map { item in
                 var item = item
                 // 上次退出时没下完的：标成暂停，已下的部分还在，点继续就接着下。
@@ -161,8 +161,8 @@ final class DownloadManager {
         lastSave = Date()
         let snapshot = items
         let url = storeURL
-        Task.detached(priority: .utility) {
-            if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: url, options: .atomic) }
+        io.async {
+            try? AtomicJSONStore.save(snapshot, to: url)
         }
     }
 

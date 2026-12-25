@@ -18,8 +18,10 @@ final class BiliHTTP: Sendable {
     static let shared = BiliHTTP()
 
     private let session: URLSession
+    private let retryPolicy: NetClient.RetryPolicy
     let cookies = CookieStore()
     let wbi = WBIKeyStore()
+    let cache: ResponseCache
     private let buvid = BuvidStore()
 
     static let browserUserAgent =
@@ -36,26 +38,65 @@ final class BiliHTTP: Sendable {
         ]
     }
 
-    init() {
-        // Cookie 手动拼进请求头，所以用 api 配置（不带系统 Cookie 罐、不缓存）。
-        let config = NetClient.configuration(.api)
-        // 上游 HTTP::TIMEOUT 默认 10 秒。
-        config.timeoutIntervalForRequest = 10
-        config.httpAdditionalHeaders = [
-            "User-Agent": "wiliwili",
-            "Referer": "https://www.bilibili.com/client",
-            "Origin": "https://www.bilibili.com",
-        ]
-        session = URLSession(configuration: config)
+    init(
+        session: URLSession? = nil,
+        retryPolicy: NetClient.RetryPolicy = .default,
+        cache: ResponseCache = ResponseCache(maxEntries: 256)
+    ) {
+        if let session {
+            self.session = session
+        } else {
+            // Cookie 手动拼进请求头，所以用 api 配置（不带系统 Cookie 罐、不缓存）。
+            let config = NetClient.configuration(.api)
+            // 上游 HTTP::TIMEOUT 默认 10 秒。
+            config.timeoutIntervalForRequest = 10
+            config.httpAdditionalHeaders = [
+                "User-Agent": "wiliwili",
+                "Referer": "https://www.bilibili.com/client",
+                "Origin": "https://www.bilibili.com",
+            ]
+            self.session = URLSession(configuration: config)
+        }
+        self.retryPolicy = retryPolicy
+        self.cache = cache
+    }
+
+    /// 按 URL 前缀失效只读元数据响应缓存。
+    func invalidateCache(prefix: String) async {
+        await cache.invalidate(prefix: prefix)
+    }
+
+    /// 清空全部只读元数据响应缓存（例如切换账号/登出时调用）。
+    func clearCache() async {
+        await cache.clear()
+    }
+
+    private func cacheKey(url: String, parameters: [(String, String)]) async -> String {
+        let uid = await cookies.userID
+        return ResponseCache.cacheKey(url: url, parameters: parameters, scope: uid.isEmpty ? "anon" : uid)
     }
 
     /// GET 并解出 `data`（或 `result`）字段，对应上游 `getResultAsync`。
+    /// 传入 `cacheTTL`（默认 nil）时对成功响应启用轻量级内存缓存；业务错误（`code != 0`）绝不缓存。
     func getResult<T: Decodable & Sendable>(
         _ url: String,
         _ parameters: [(String, String)] = [],
         as type: T.Type = T.self,
-        headers: [String: String]? = nil
+        headers: [String: String]? = nil,
+        cacheTTL: TimeInterval? = nil
     ) async throws -> T {
+        if let ttl = cacheTTL, ttl > 0 {
+            let key = await cacheKey(url: url, parameters: parameters)
+            if let cached = await cache.get(key),
+                let decoded = try? Self.parseEnvelope(cached, as: T.self)
+            {
+                return decoded
+            }
+            let data = try await getRaw(url, parameters, headers: headers).0
+            let decoded = try Self.parseEnvelope(data, as: T.self)
+            await cache.set(key, data: data, ttl: ttl)
+            return decoded
+        }
         let data = try await get(url, parameters, headers: headers)
         return try Self.parseEnvelope(data, as: T.self)
     }
@@ -72,11 +113,22 @@ final class BiliHTTP: Sendable {
     }
 
     /// 先确保 WBI 口令，再加上 `wts` 与 `w_rid` 签名后 GET，返回原始响应体。
+    /// 启用 `cacheTTL` 时按签名前参数建键，避免 `wts` 秒级变化导致缓存失效。
     func getWithWbi(
         _ url: String,
         _ parameters: [(String, String)] = [],
-        headers: [String: String]? = nil
+        headers: [String: String]? = nil,
+        cacheTTL: TimeInterval? = nil
     ) async throws -> Data {
+        if let ttl = cacheTTL, ttl > 0 {
+            let key = await cacheKey(url: url, parameters: parameters)
+            if let cached = await cache.get(key) { return cached }
+            let mixinKey = try await wbi.mixinKey(using: self)
+            let signed = WBI.sign(parameters, mixinKey: mixinKey)
+            let data = try await getRaw(url, signed, headers: headers).0
+            await cache.set(key, data: data, ttl: ttl)
+            return data
+        }
         let mixinKey = try await wbi.mixinKey(using: self)
         let signed = WBI.sign(parameters, mixinKey: mixinKey)
         return try await get(url, signed, headers: headers)
@@ -87,8 +139,23 @@ final class BiliHTTP: Sendable {
         _ url: String,
         _ parameters: [(String, String)] = [],
         as type: T.Type = T.self,
-        headers: [String: String]? = nil
+        headers: [String: String]? = nil,
+        cacheTTL: TimeInterval? = nil
     ) async throws -> T {
+        if let ttl = cacheTTL, ttl > 0 {
+            let key = await cacheKey(url: url, parameters: parameters)
+            if let cached = await cache.get(key),
+                let decoded = try? Self.parseEnvelope(cached, as: T.self)
+            {
+                return decoded
+            }
+            let mixinKey = try await wbi.mixinKey(using: self)
+            let signed = WBI.sign(parameters, mixinKey: mixinKey)
+            let data = try await getRaw(url, signed, headers: headers).0
+            let decoded = try Self.parseEnvelope(data, as: T.self)
+            await cache.set(key, data: data, ttl: ttl)
+            return decoded
+        }
         let data = try await getWithWbi(url, parameters, headers: headers)
         return try Self.parseEnvelope(data, as: T.self)
     }
@@ -100,8 +167,20 @@ final class BiliHTTP: Sendable {
     }
 
     /// 发送 GET 请求，返回原始响应体；非 200 状态码按上游文案报错。
-    func get(_ url: String, _ parameters: [(String, String)] = [], headers: [String: String]? = nil) async throws -> Data {
-        try await getRaw(url, parameters, headers: headers).0
+    func get(
+        _ url: String,
+        _ parameters: [(String, String)] = [],
+        headers: [String: String]? = nil,
+        cacheTTL: TimeInterval? = nil
+    ) async throws -> Data {
+        if let ttl = cacheTTL, ttl > 0 {
+            let key = await cacheKey(url: url, parameters: parameters)
+            if let cached = await cache.get(key) { return cached }
+            let data = try await getRaw(url, parameters, headers: headers).0
+            await cache.set(key, data: data, ttl: ttl)
+            return data
+        }
+        return try await getRaw(url, parameters, headers: headers).0
     }
 
     /// 表单 POST，对应上游 `postResultAsync`：只检查外层 code，不关心 data。
@@ -137,13 +216,15 @@ final class BiliHTTP: Sendable {
         request.httpBody = Data(WBI.encodeQuery(form).utf8)
         let cookieHeader = await cookies.headerValue()
         if !cookieHeader.isEmpty { request.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
-        let (data, response): (Data, URLResponse)
+        let (data, http): (Data, HTTPURLResponse)
         do {
-            (data, response) = try await session.data(for: request)
+            // POST 写入操作绝不自动重试。
+            (data, http) = try await NetClient.response(request, on: session, retry: .none)
         } catch {
+            if error.isCancellation || error is URLError { throw error }
             throw BiliError(message: error.localizedDescription, code: -1)
         }
-        if let http = response as? HTTPURLResponse, http.statusCode != 200 {
+        if http.statusCode != 200 {
             throw BiliError(message: "Network error. [Status code: \(http.statusCode) ]", code: http.statusCode)
         }
         return data
@@ -181,13 +262,13 @@ final class BiliHTTP: Sendable {
         if !cookieHeader.isEmpty {
             request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
-        let (data, response): (Data, URLResponse)
+        let (data, http): (Data, HTTPURLResponse)
         do {
-            (data, response) = try await session.data(for: request)
+            (data, http) = try await NetClient.response(request, on: session, retry: retryPolicy)
         } catch {
+            if error.isCancellation || error is URLError { throw error }
             throw BiliError(message: error.localizedDescription, code: -1)
         }
-        guard let http = response as? HTTPURLResponse else { throw BiliError(message: "Network error", code: -1) }
         if http.statusCode != 200 {
             throw BiliError(
                 message: "Network error. [Status code: \(http.statusCode) ]", code: http.statusCode)

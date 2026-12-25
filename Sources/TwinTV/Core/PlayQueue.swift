@@ -144,7 +144,7 @@ final class PlayQueueStore {
 
     private let fileURL: URL
 
-    private struct Snapshot: Codable {
+    private struct Snapshot: Codable, Sendable {
         var items: [PlayQueueItem]
         var currentID: String?
     }
@@ -229,19 +229,17 @@ final class PlayQueueStore {
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: fileURL),
-            let snap = try? JSONDecoder().decode(Snapshot.self, from: data)
-        else { return }
+        let snap = AtomicJSONStore.load(
+            Snapshot.self,
+            from: fileURL,
+            default: Snapshot(items: [], currentID: nil)
+        ).value
         items = snap.items
         currentID = snap.currentID.flatMap { id in items.contains { $0.id == id } ? id : nil }
     }
 
     private func save() {
-        let dir = fileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let snap = Snapshot(items: items, currentID: currentID)
-        if let data = try? JSONEncoder().encode(snap) {
-            try? data.write(to: fileURL, options: .atomic)
-        }
+        try? AtomicJSONStore.save(snap, to: fileURL)
     }
 }

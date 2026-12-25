@@ -267,28 +267,37 @@ final class InterestStore: @unchecked Sendable {
     private var events: [WatchEvent] = []
     private var loaded = false
     private let io = DispatchQueue(label: "interest-store", qos: .utility)
+    private let customFileURL: URL?
+
+    init(storageURL: URL? = nil) {
+        self.customFileURL = storageURL
+    }
 
     private var fileURL: URL {
+        if let customFileURL { return customFileURL }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         let dir = base.appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.wiliwili.mac", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("interest-log.json")
     }
 
     private func loadIfNeeded() {
         guard !loaded else { return }
         loaded = true
-        if let data = try? Data(contentsOf: fileURL), let list = try? JSONDecoder().decode([WatchEvent].self, from: data) {
-            events = list
+        events = AtomicJSONStore.load([WatchEvent].self, from: fileURL, default: []).value
+    }
+
+    /// 必须在持有 `lock` 时调用：按锁顺序入队到串行队列，避免并发更新时旧快照覆盖新快照。
+    private func enqueueSaveLocked(_ snapshot: [WatchEvent]) {
+        let url = fileURL
+        io.async {
+            try? AtomicJSONStore.save(snapshot, to: url)
         }
     }
 
-    private func save(_ snapshot: [WatchEvent]) {
-        let url = fileURL
-        io.async {
-            if let data = try? JSONEncoder().encode(snapshot) { try? data.write(to: url, options: .atomic) }
-        }
+    /// 等待所有挂起的后台写盘完成（供测试与优雅退出使用）。
+    func flushForTesting() {
+        io.sync {}
     }
 
     /// 记录一次观看。同一天内紧接的元数据补全直接合并；超过 15 秒再次打开同一视频则累计观看次数。
@@ -318,9 +327,8 @@ final class InterestStore: @unchecked Sendable {
             events.append(initial)
             if events.count > Self.limit { events.removeFirst(events.count - Self.limit) }
         }
-        let snapshot = events
+        enqueueSaveLocked(events)
         lock.unlock()
-        save(snapshot)
         NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 
@@ -335,7 +343,6 @@ final class InterestStore: @unchecked Sendable {
         guard fraction.isFinite else { return }
         lock.lock()
         loadIfNeeded()
-        var snapshot: [WatchEvent]?
         if let i = events.lastIndex(where: { $0.platform == platform && $0.id == id }) {
             var changed = false
             if fraction > (events[i].watched ?? 0) + 0.05 {
@@ -352,10 +359,9 @@ final class InterestStore: @unchecked Sendable {
                 events[i].watchSeconds = sec
                 changed = true
             }
-            if changed { snapshot = events }
+            if changed { enqueueSaveLocked(events) }
         }
         lock.unlock()
-        if let snapshot { save(snapshot) }
     }
 
     /// 把点赞 / 投币 / 收藏写进该视频最近一条观看记录。没有记录时补一条，避免互动信号丢掉。
@@ -379,9 +385,8 @@ final class InterestStore: @unchecked Sendable {
             events.append(event)
             if events.count > Self.limit { events.removeFirst(events.count - Self.limit) }
         }
-        let snapshot = events
+        enqueueSaveLocked(events)
         lock.unlock()
-        save(snapshot)
         NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 
@@ -436,9 +441,8 @@ final class InterestStore: @unchecked Sendable {
         lock.lock()
         loadIfNeeded()
         events.removeAll { $0.platform == platform }
-        let snapshot = events
+        enqueueSaveLocked(events)
         lock.unlock()
-        save(snapshot)
         NotificationCenter.default.post(name: Self.didChange, object: nil)
     }
 

@@ -341,7 +341,7 @@ struct CommunityPostTests {
             if case .error = presenter.state { break }
             try? await Task.sleep(for: .milliseconds(10))
         }
-        #expect(presenter.state == .error("风控校验失败"))
+        #expect(presenter.state == .error("请求过于频繁或触发风控限制，请稍后重试或刷新登录状态"))
         #expect(presenter.isRefreshing == false)
     }
 
