@@ -227,6 +227,10 @@ struct CommandPaletteView: View {
             didExecute = false
             fieldFocused = true
         }
+        .onDisappear {
+            fieldFocused = false
+            PlaybackMenuState.shared.clearTypingIfNoTextResponder()
+        }
         .onChange(of: query) { _, _ in
             selectedIndex = 0
         }

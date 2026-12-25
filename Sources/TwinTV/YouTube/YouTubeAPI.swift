@@ -63,7 +63,10 @@ struct YouTubeChannelInfo: Sendable, Equatable {
     var id: String
     var name = ""
     var avatar = ""
+    var banner = ""
+    var handle = ""
     var subscribers = ""
+    var videoCount = ""
     var description = ""
     var isSubscribed = false
 }
@@ -96,7 +99,9 @@ struct YouTubeComment: Sendable, Identifiable, Hashable {
 enum YouTubeAPI {
     static let base = "https://www.youtube.com/youtubei/v1/"
     /// 网页客户端版本号。YouTube 接受较旧的版本号；过旧时接口会报错，改这里即可。
-    static let clientVersion = "2.20251105.01.00"
+    static let clientVersion = "2.20261222.00.00"
+    static let userAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     static var context: [String: Any] {
         let lang = Locale.preferredLanguages.first ?? "zh-CN"
@@ -110,6 +115,9 @@ enum YouTubeAPI {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
         request.setValue("https://www.youtube.com", forHTTPHeaderField: "X-Origin")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("1", forHTTPHeaderField: "X-Youtube-Client-Name")
+        request.setValue(clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
         request.timeoutInterval = 15
         var payload = body
         payload["context"] = context
@@ -121,14 +129,15 @@ enum YouTubeAPI {
             request.setValue(auth.header, forHTTPHeaderField: "Authorization")
             // 浏览器里第一个（通常唯一）登录的 Google 账号是 0；写 1 会请求“第二个账号”，返回近乎未登录的空页面。
             request.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
-            request.setValue("1", forHTTPHeaderField: "X-Youtube-Client-Name")
-            request.setValue(clientVersion, forHTTPHeaderField: "X-Youtube-Client-Version")
         }
         let (data, response) = try await NetClient.response(request)
         guard response.statusCode == 200,
             let json = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
-            throw BiliError(message: "YouTube 请求失败（\(response.statusCode)）", code: -1)
+            if response.statusCode == 403, auth == nil {
+                throw BiliError(message: "YouTube 暂时限制了该接口请求（403），登录后通常可恢复正常", code: 403)
+            }
+            throw BiliError(message: "YouTube 请求失败（\(response.statusCode)）", code: response.statusCode)
         }
         if auth != nil {
             // 会话 Cookie 轮换：把响应里更新的值记下来。
@@ -204,46 +213,60 @@ enum YouTubeAPI {
 
     static func parseChannelInfo(_ json: [String: Any], channelID: String) -> YouTubeChannelInfo {
         var info = YouTubeChannelInfo(id: channelID)
+        if let meta = first("channelMetadataRenderer", in: json) {
+            if info.name.isEmpty { info.name = meta["title"] as? String ?? "" }
+            let metaDesc = meta["description"] as? String ?? ""
+            if !metaDesc.isEmpty { info.description = metaDesc }
+            if info.avatar.isEmpty { info.avatar = thumbnail(meta["avatar"]) }
+        }
         if let header = first("c4TabbedHeaderRenderer", in: json) {
-            info.name = text(header["title"])
-            info.avatar = thumbnail(header["avatar"])
+            if info.name.isEmpty { info.name = text(header["title"]) }
+            if info.avatar.isEmpty { info.avatar = thumbnail(header["avatar"]) }
+            info.banner = thumbnail(header["banner"])
+            info.handle = text(header["channelHandleText"])
             info.subscribers = text(header["subscriberCountText"])
+            info.videoCount = text(header["videosCountText"])
         }
         if let header = first("pageHeaderViewModel", in: json) {
             if info.name.isEmpty {
                 info.name = text((header["title"] as? [String: Any])?["dynamicTextViewModel"].flatMap { ($0 as? [String: Any])?["text"] })
             }
             if info.avatar.isEmpty, let image = header["image"] {
-                info.avatar = firstImageURL(in: image)
+                info.avatar = bestImageURL(in: image)
             }
-            if info.description.isEmpty, let desc = header["description"] {
-                info.description = text(desc)
-                if info.description.isEmpty {
+            if info.banner.isEmpty, let banner = header["banner"] {
+                info.banner = bestImageURL(in: banner)
+            }
+            if let desc = header["description"] {
+                var headerDesc = text(desc)
+                if headerDesc.isEmpty {
                     walk(desc) { k, v in
-                        if info.description.isEmpty, k == "descriptionPreviewViewModel" {
-                            info.description = text(v["description"])
+                        if headerDesc.isEmpty, k == "descriptionPreviewViewModel" {
+                            headerDesc = text(v["description"])
                         }
                     }
                 }
+                if headerDesc.count > info.description.count {
+                    info.description = headerDesc
+                }
             }
-            if info.subscribers.isEmpty, let meta = header["metadata"] {
+            if let meta = header["metadata"] {
                 walk(meta) { k, v in
-                    guard info.subscribers.isEmpty, k == "contentMetadataViewModel" else { return }
+                    guard k == "contentMetadataViewModel" else { return }
                     for row in v["metadataRows"] as? [[String: Any]] ?? [] {
                         for part in row["metadataParts"] as? [[String: Any]] ?? [] {
                             let s = text(part["text"])
-                            if s.contains("订阅") || s.lowercased().contains("subscriber") {
+                            if info.handle.isEmpty, s.hasPrefix("@") {
+                                info.handle = s
+                            } else if info.subscribers.isEmpty, s.contains("订阅") || s.lowercased().contains("subscriber") {
                                 info.subscribers = s
+                            } else if info.videoCount.isEmpty, s.contains("视频") || s.contains("影片") || s.lowercased().contains("video") {
+                                info.videoCount = s
                             }
                         }
                     }
                 }
             }
-        }
-        if let meta = first("channelMetadataRenderer", in: json) {
-            if info.name.isEmpty { info.name = meta["title"] as? String ?? "" }
-            if info.description.isEmpty { info.description = meta["description"] as? String ?? "" }
-            if info.avatar.isEmpty { info.avatar = thumbnail(meta["avatar"]) }
         }
         if let subRenderer = first("subscribeButtonRenderer", in: json),
             let subscribed = subRenderer["subscribed"] as? Bool
@@ -258,8 +281,86 @@ enum YouTubeAPI {
     }
 
     static func watchInfo(_ videoID: String) async throws -> YouTubeWatchInfo {
-        let json = try await post("next", ["videoId": videoID])
-        return parseWatchInfo(json, videoID: videoID)
+        do {
+            let json = try await post("next", ["videoId": videoID])
+            return parseWatchInfo(json, videoID: videoID)
+        } catch {
+            if error is CancellationError { throw error }
+            // 部分网络环境下未登录直调 /youtubei/v1/next 会被返回 403，回退读取网页版 watch 页内嵌的 ytInitialData。
+            if let fallback = try? await fetchWatchInitialData(videoID) {
+                return parseWatchInfo(fallback, videoID: videoID)
+            }
+            throw error
+        }
+    }
+
+    /// 从 `https://www.youtube.com/watch?v=<id>` 页面提取 `ytInitialData` JSON（与 `next` 接口结构一致）。
+    static func fetchWatchInitialData(_ videoID: String) async throws -> [String: Any] {
+        guard isValidVideoID(videoID),
+              let url = URL(string: "https://www.youtube.com/watch?v=\(videoID)")
+        else {
+            throw BiliError(message: "无效的 YouTube 视频编号", code: -1)
+        }
+        var request = URLRequest(url: url)
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        let lang = Locale.preferredLanguages.first ?? "zh-CN"
+        request.setValue("\(lang),zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
+        request.timeoutInterval = 15
+        request.httpShouldHandleCookies = false
+        if let auth = await YouTubeAccount.shared.authorization() {
+            request.setValue(auth.cookie, forHTTPHeaderField: "Cookie")
+        }
+        let (data, response) = try await NetClient.response(request)
+        guard response.statusCode == 200,
+              let html = String(data: data, encoding: .utf8),
+              let json = extractJSONObject(from: html, after: "var ytInitialData =")
+                  ?? extractJSONObject(from: html, after: "window[\"ytInitialData\"] =")
+        else {
+            throw BiliError(message: "YouTube 播放页加载失败（\(response.statusCode)）", code: response.statusCode)
+        }
+        return json
+    }
+
+    /// 从 HTML / JS 源码中在指定标记之后提取第一个完整平衡的 JSON 对象。
+    static func extractJSONObject(from text: String, after marker: String) -> [String: Any]? {
+        guard let markerRange = text.range(of: marker),
+              let openBrace = text[markerRange.upperBound...].firstIndex(of: "{")
+        else { return nil }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var idx = openBrace
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                if ch == "\"" {
+                    inString = true
+                } else if ch == "{" {
+                    depth += 1
+                } else if ch == "}" {
+                    depth -= 1
+                    if depth == 0 {
+                        let slice = text[openBrace...idx]
+                        if let data = slice.data(using: .utf8),
+                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+                        {
+                            return obj
+                        }
+                        return nil
+                    }
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return nil
     }
 
     static func parseWatchInfo(_ json: [String: Any], videoID: String) -> YouTubeWatchInfo {
@@ -543,17 +644,51 @@ enum YouTubeAPI {
                 if let v = parseVideoRenderer(value), seen.insert(v.id).inserted { videos.append(v) }
             case "lockupViewModel":
                 if let v = parseLockup(value), seen.insert(v.id).inserted { videos.append(v) }
-            case "continuationCommand":
-                if continuation == nil { continuation = value["token"] as? String }
             default: break
             }
         }
+        // 只从内容区 / 翻页响应提取 continuationItemRenderer 的分页 token，跳过 header（筛选 chipBar、频道简介弹窗等）。
+        continuation = extractFeedContinuation(in: json)
         var notice: String?
         if videos.isEmpty, let nudge = first("feedNudgeRenderer", in: json) {
             let parts = [text(nudge["title"]), text(nudge["subtitle"])].filter { !$0.isEmpty }
             notice = parts.isEmpty ? nil : parts.joined(separator: "\n")
         }
         return YouTubePage(videos: videos, continuation: continuation, notice: notice)
+    }
+
+    private static let ignoredContinuationKeys: Set<String> = [
+        "header", "topbar", "chipBar", "chipBarViewModel", "chipCloudRenderer",
+        "engagementPanel", "engagementPanels", "showEngagementPanelEndpoint",
+    ]
+
+    /// 提取列表分页 continuation token（忽略 header 芯片栏与弹窗里的 continuationCommand）。
+    static func extractFeedContinuation(in node: Any) -> String? {
+        var token: String?
+        func scan(_ current: Any) {
+            guard token == nil else { return }
+            if let dict = current as? [String: Any] {
+                if let cont = dict["continuationItemRenderer"] as? [String: Any],
+                   let ep = cont["continuationEndpoint"] as? [String: Any],
+                   let cmd = ep["continuationCommand"] as? [String: Any],
+                   let t = cmd["token"] as? String, !t.isEmpty
+                {
+                    token = t
+                    return
+                }
+                for (k, v) in dict where !ignoredContinuationKeys.contains(k) {
+                    scan(v)
+                    if token != nil { return }
+                }
+            } else if let array = current as? [Any] {
+                for item in array {
+                    scan(item)
+                    if token != nil { return }
+                }
+            }
+        }
+        scan(node)
+        return token
     }
 
     private static func parseVideoRenderer(_ r: [String: Any]) -> YouTubeVideo? {
@@ -577,25 +712,55 @@ enum YouTubeAPI {
         var v = YouTubeVideo(id: id)
         let meta = ((r["metadata"] as? [String: Any])?["lockupMetadataViewModel"] as? [String: Any]) ?? [:]
         v.title = ((meta["title"] as? [String: Any])?["content"] as? String) ?? ""
-        // 元数据行：第一行频道，第二行“观看次数 · 时间”。
-        var rows: [String] = []
+        if let image = meta["image"] {
+            walk(image) { key, value in
+                if v.channelID.isEmpty, key == "browseEndpoint", let cid = value["browseId"] as? String {
+                    v.channelID = cid
+                }
+            }
+        }
+        // 元数据行：
+        // - 首页/相关推荐通常有两行：第一行频道，第二行 [观看次数, 发布时间]；
+        // - 频道投稿页只有一行：[观看次数, 发布时间]（没有频道名行）。
+        var rowParts: [[String]] = []
         walk(meta["metadata"] ?? [:]) { key, value in
             if key == "metadataRows", let list = value["__array"] as? [[String: Any]] {
                 for row in list {
                     let parts = (row["metadataParts"] as? [[String: Any]])?.compactMap {
                         ($0["text"] as? [String: Any])?["content"] as? String
-                    } ?? []
-                    rows.append(parts.joined(separator: " · "))
+                    }.filter { !$0.isEmpty } ?? []
+                    if !parts.isEmpty { rowParts.append(parts) }
                 }
             }
         }
-        v.channel = rows.first ?? ""
-        if rows.count > 1 { v.views = rows[1] }
+        if rowParts.count >= 2 {
+            v.channel = rowParts[0].joined(separator: " · ")
+            let stats = rowParts[1]
+            v.views = stats.first ?? ""
+            if stats.count > 1 { v.published = stats.dropFirst().joined(separator: " · ") }
+        } else if let only = rowParts.first {
+            if only.count >= 2 || meta["image"] == nil {
+                v.views = only.first ?? ""
+                if only.count > 1 { v.published = only.dropFirst().joined(separator: " · ") }
+            } else {
+                v.channel = only.first ?? ""
+            }
+        }
         walk(r["contentImage"] ?? [:]) { key, value in
             if key == "image", v.thumbnail.isEmpty, let sources = value["sources"] as? [[String: Any]] {
-                v.thumbnail = (sources.last?["url"] as? String) ?? ""
+                var url = (sources.last?["url"] as? String) ?? ""
+                if url.hasPrefix("//") { url = "https:" + url }
+                v.thumbnail = url
             }
-            if key == "thumbnailBadgeViewModel", v.duration.isEmpty { v.duration = (value["text"] as? String) ?? "" }
+            if key == "thumbnailBadgeViewModel" {
+                let style = (value["badgeStyle"] as? String) ?? ""
+                if style.contains("LIVE") {
+                    v.isLive = true
+                    v.duration = ""
+                } else if !v.isLive, v.duration.isEmpty {
+                    v.duration = (value["text"] as? String) ?? ""
+                }
+            }
         }
         return v
     }
@@ -639,6 +804,32 @@ enum YouTubeAPI {
         }
         visit(node)
         return found
+    }
+
+    /// 节点里分辨率最高（优先按 `width` 最大，其次按数组末项）的图片地址（用于 banner / avatarStack 的 sources[].url）。
+    static func bestImageURL(in node: Any) -> String {
+        var bestURL = ""
+        var bestWidth = -1
+        func visit(_ n: Any) {
+            if let d = n as? [String: Any] {
+                if let url = d["url"] as? String, url.hasPrefix("http") || url.hasPrefix("//") {
+                    let normalized = url.hasPrefix("//") ? "https:" + url : url
+                    let w = (d["width"] as? Int) ?? (d["width"] as? NSNumber)?.intValue ?? 0
+                    if w >= bestWidth {
+                        bestWidth = w
+                        bestURL = normalized
+                    }
+                    return
+                }
+                for key in d.keys.sorted() {
+                    if let val = d[key] { visit(val) }
+                }
+            } else if let a = n as? [Any] {
+                a.forEach(visit)
+            }
+        }
+        visit(node)
+        return bestURL
     }
 
     static func text(_ node: Any?) -> String {

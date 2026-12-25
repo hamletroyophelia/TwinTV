@@ -271,6 +271,7 @@ enum DanmakuProtobufParser {
     private static func parseElem(_ data: Data) -> DanmakuItem? {
         var reader = WireReader(data: data)
         var id: UInt64 = 0
+        var idStr = ""
         var progressMs = 0
         var mode = 1
         var fontSize = 25
@@ -291,6 +292,10 @@ enum DanmakuProtobufParser {
                     content = String(decoding: bytes, as: UTF8.self)
                 }
             case (9, 0): weight = Int(Int64(bitPattern: reader.readVarint() ?? 1))
+            case (12, 2):
+                if let bytes = reader.readBytes() {
+                    idStr = String(decoding: bytes, as: UTF8.self)
+                }
             default:
                 guard reader.skip(wireType: wireType) else { return nil }
             }
@@ -302,7 +307,7 @@ enum DanmakuProtobufParser {
             fontSize: fontSize,
             color: color,
             level: weight,
-            dmid: id > 0 ? String(id) : "")
+            dmid: id > 0 ? String(id) : idStr)
     }
 
     private struct WireReader {

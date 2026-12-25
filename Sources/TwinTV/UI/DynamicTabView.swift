@@ -15,6 +15,7 @@ struct DynamicTabView: View {
     @State private var kind: FeedKind = .video
     @State private var feed = FeedPresenter.dynamicAll()
     @State private var postFeed = CommunityPostPresenter.bilibili()
+    @State private var lastSessionVersion: Int?
     @Environment(\.openUpSpace) private var openUpSpace
 
     var body: some View {
@@ -46,14 +47,14 @@ struct DynamicTabView: View {
                 .padding(.bottom, TwinSpacing.s)
                 Divider()
                 if kind == .video {
-                    VideoGridView(presenter: feed, onSelect: onSelect).id(selected ?? 0)
+                    VideoGridView(presenter: feed, onSelect: onSelect).id(ObjectIdentifier(feed))
                 } else {
                     CommunityPostFeedView(
                         presenter: postFeed,
                         onSelectVideo: onSelect,
                         emptyMessage: "暂无图文动态，试试切换其他 UP 主或稍后刷新"
                     )
-                    .id("posts-\(selected ?? 0)")
+                    .id(ObjectIdentifier(postFeed))
                 }
             } else {
                 VStack(spacing: TwinSpacing.sPlus) {
@@ -64,9 +65,17 @@ struct DynamicTabView: View {
             }
         }
         .task(id: account.sessionVersion) {
-            feed = .dynamicAll()
-            postFeed = .bilibili()
-            selected = nil
+            if let last = lastSessionVersion, last != account.sessionVersion {
+                feed.cancel()
+                feed = .dynamicAll()
+                postFeed = .bilibili()
+                selected = nil
+            }
+            lastSessionVersion = account.sessionVersion
+            guard account.isLoggedIn else {
+                ups = []
+                return
+            }
             ups = (try? await BiliAPI.getDynamicUpList()) ?? []
         }
     }
@@ -76,12 +85,14 @@ struct DynamicTabView: View {
             HStack(spacing: TwinSpacing.l) {
                 upButton(name: "全部", face: nil, hasUpdate: false, isSelected: selected == nil) {
                     selected = nil
+                    feed.cancel()
                     feed = .dynamicAll()
                     postFeed = .bilibili()
                 }
                 ForEach(ups) { up in
                     upButton(name: up.uname, face: up.face, hasUpdate: up.hasUpdate, isSelected: selected == up.mid) {
                         selected = up.mid
+                        feed.cancel()
                         feed = .userVideos(mid: up.mid)
                         postFeed = .bilibili(hostMid: up.mid)
                     }

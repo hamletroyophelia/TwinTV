@@ -134,7 +134,7 @@ struct VideoDetailView: View {
                     coverURL: model.detail.flatMap { BiliImage.url($0.pic, BiliImage.horizontalExt) },
                     accent: TwinTheme.bilibili,
                     platformLabel: "哔哩哔哩",
-                    isPlaying: p.timeControlStatus == .playing,
+                    isPlaying: PlaybackControlsModel.shouldPause(status: p.timeControlStatus, rate: p.rate),
                     currentTime: model.player.currentTime,
                     duration: model.player.duration,
                     volume: Double(p.volume),
@@ -143,7 +143,11 @@ struct VideoDetailView: View {
                     externalBilingualDoc: nil,
                     audioOnly: model.player.audioOnly,
                     onTogglePlay: {
-                        if p.timeControlStatus == .playing { p.pause() } else { p.play() }
+                        if PlaybackControlsModel.shouldPause(status: p.timeControlStatus, rate: p.rate) {
+                            p.pause()
+                        } else {
+                            p.play()
+                        }
                     },
                     onSeek: { model.player.seek(to: $0) },
                     onPrev: nil,

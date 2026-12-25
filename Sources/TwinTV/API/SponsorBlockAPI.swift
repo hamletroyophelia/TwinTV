@@ -141,7 +141,8 @@ enum SponsorBlock {
     static func parseOfficialMirrorNodes(_ data: Data) -> [ServerNode]? {
         struct Payload: Decodable {
             struct Entry: Decodable {
-                var url: String
+                var url: String?
+                var domain: String?
                 var type: String?
                 var role: String?
                 var name: String?
@@ -154,7 +155,15 @@ enum SponsorBlock {
         var result: [ServerNode] = []
         for entry in payload.nodes {
             if entry.online == false || entry.ready == false { continue }
-            guard let normalized = normalizeServerURL(entry.url) else { continue }
+            let rawURL: String
+            if let u = entry.url, !u.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                rawURL = u
+            } else if let d = entry.domain?.trimmingCharacters(in: .whitespacesAndNewlines), !d.isEmpty {
+                rawURL = d.hasPrefix("http://") || d.hasPrefix("https://") ? d : "https://\(d)"
+            } else {
+                continue
+            }
+            guard let normalized = normalizeServerURL(rawURL) else { continue }
             let rawRole = (entry.type ?? entry.role ?? "mirror").lowercased()
             let role: ServerRole = rawRole == "primary" ? .primary : .mirror
             result.append(ServerNode(

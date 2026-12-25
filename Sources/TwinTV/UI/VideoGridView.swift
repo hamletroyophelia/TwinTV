@@ -109,7 +109,7 @@ struct VideoGridView: View {
         .animation(TwinMotion.fade, value: presenter.items.isEmpty)
         .overlay(alignment: .bottomTrailing) { refreshButton }
         .twinToast(toasts)
-        .onAppear { presenter.loadIfNeeded() }
+        .task(id: ObjectIdentifier(presenter)) { presenter.loadIfNeeded() }
     }
 
     private static let topID = "grid-top"

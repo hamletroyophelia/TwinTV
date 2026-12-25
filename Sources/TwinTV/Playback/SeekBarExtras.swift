@@ -132,18 +132,57 @@ struct VideoShot: Sendable, Equatable {
 }
 
 extension BiliAPI {
-    /// 高能进度条：`bvc.bilivideo.com/pbp/data`（官方高频播放 / 弹幕密度曲线，附带 Referer 与浏览器 UA）。
-    static func getDanmakuDensity(cid: UInt64, bvid: String) async -> (values: [Double], step: Double)? {
-        guard let url = URL(string: "https://bvc.bilivideo.com/pbp/data?cid=\(cid)&bvid=\(bvid)") else { return nil }
+    /// B 站 BV 号离线转 AV 号（标准 base58 + XOR 算法），供 PBP 等需要 `aid` 的接口使用。
+    static func bv2av(_ bvid: String) -> UInt64? {
+        let chars = Array(bvid)
+        guard chars.count == 12, chars[0] == "B", chars[1] == "V", chars[2] == "1" else { return nil }
+        let alphabet = Array("FcwAPNKTMug3GV5Lj7EJnHpWsx4tb8haYeviqBz6rkCy12mUSDQX9RdoZf")
+        var sw = chars
+        sw.swapAt(3, 9)
+        sw.swapAt(4, 7)
+        var tmp: UInt64 = 0
+        for ch in sw[3...] {
+            guard let idx = alphabet.firstIndex(of: ch) else { return nil }
+            tmp = tmp * 58 + UInt64(idx)
+        }
+        return (tmp & 2_251_799_813_685_247) ^ 23_442_827_791_579
+    }
+
+    /// 高能进度条：`bvc.bilivideo.com/pbp/data`（官方高频播放 / 弹幕密度曲线，需带 `aid` 与 `r=loader`）。
+    static func getDanmakuDensity(cid: UInt64, bvid: String, aid: UInt64 = 0) async -> (values: [Double], step: Double)? {
+        let resolvedAid = aid > 0 ? aid : (bv2av(bvid) ?? 0)
+        var components = URLComponents(string: "https://bvc.bilivideo.com/pbp/data")!
+        var items = [URLQueryItem(name: "cid", value: String(cid))]
+        if resolvedAid > 0 { items.append(.init(name: "aid", value: String(resolvedAid))) }
+        if !bvid.isEmpty { items.append(.init(name: "bvid", value: bvid)) }
+        if resolvedAid > 0 { items.append(.init(name: "r", value: "loader")) }
+        components.queryItems = items
+        guard let url = components.url else { return nil }
         var req = URLRequest(url: url)
         req.setValue("https://www.bilibili.com/video/\(bvid)", forHTTPHeaderField: "Referer")
         req.setValue(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
             forHTTPHeaderField: "User-Agent")
-        guard let (data, _) = await NetClient.fetch(req),
-            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let step = (json["step_sec"] as? NSNumber)?.doubleValue, step > 0,
-            let events = json["events"] as? [String: Any], let raw = events["default"] as? [NSNumber], raw.count > 2
+        guard let (data, _) = await NetClient.fetch(req) else { return nil }
+        return parseDanmakuDensity(data)
+    }
+
+    /// 解析 PBP 响应：兼容新版 `modules[].params.data` 包裹格式与旧版顶层 `{step_sec, events.default}` 格式。
+    static func parseDanmakuDensity(_ data: Data) -> (values: [Double], step: Double)? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let payload: [String: Any]
+        if let modules = root["modules"] as? [[String: Any]],
+            let pbp = modules.first(where: { ($0["name"] as? String) == "pbp" }) ?? modules.first,
+            let params = pbp["params"] as? [String: Any],
+            let nested = params["data"] as? [String: Any]
+        {
+            payload = nested
+        } else {
+            payload = root
+        }
+        guard let step = (payload["step_sec"] as? NSNumber)?.doubleValue, step > 0,
+            let events = payload["events"] as? [String: Any],
+            let raw = events["default"] as? [NSNumber], raw.count > 2
         else { return nil }
         let values = raw.map(\.doubleValue)
         let maxValue = max(values.max() ?? 1, 0.0001)

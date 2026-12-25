@@ -28,6 +28,15 @@ final class HoldToSpeedMonitor {
         return s.key == "→" && s.modifiers.isEmpty
     }
 
+    static var interceptsSpacebar: Bool {
+        shouldInterceptSpacebar(shortcut: ShortcutCommand.playPause.shortcut)
+    }
+
+    static func shouldInterceptSpacebar(shortcut: StoredShortcut?) -> Bool {
+        guard let shortcut else { return false }
+        return shortcut.key == " " && shortcut.modifiers.isEmpty
+    }
+
     private enum Target {
         case bilibili(PlaybackControlsModel)
         case youtube(YouTubePlayerController)
@@ -70,6 +79,15 @@ final class HoldToSpeedMonitor {
         // 正在打字或上层浮层打开时，绝不拦截任何按键。
         guard modifiersEmpty, !PlaybackMenuState.isTextInputActive, let target = activeTarget else {
             return false
+        }
+
+        // 空格键直接切换播放/暂停：避免被 ScrollView、焦点按钮或隐藏菜单栏的全屏窗口吞掉。
+        if keyCode == 49, Self.interceptsSpacebar {
+            if !event.isARepeat {
+                togglePlayback(on: target)
+                notifyChrome(target)
+            }
+            return true
         }
 
         // → 键长按加速 / 点按快进
@@ -180,6 +198,26 @@ final class HoldToSpeedMonitor {
         default:
             return false
         }
+    }
+
+    private func togglePlayback(on target: Target) {
+        switch target {
+        case .bilibili(let c): c.togglePlayback()
+        case .youtube(let c): c.togglePlay()
+        }
+    }
+
+    /// 供单元测试直接验证空格键拦截逻辑（无需合成系统级 NSEvent）。
+    @discardableResult
+    func handleSpacebarForTesting(isRepeat: Bool = false, modifiersEmpty: Bool = true) -> Bool {
+        guard modifiersEmpty, !PlaybackMenuState.isTextInputActive, Self.interceptsSpacebar, let target = activeTarget else {
+            return false
+        }
+        if !isRepeat {
+            togglePlayback(on: target)
+            notifyChrome(target)
+        }
+        return true
     }
 
     private func notifyChrome(_ target: Target) {

@@ -75,7 +75,7 @@ final class PlaybackControlsModel {
         applyTimePitch(rate: effectiveRate(for: player))
         volume = Double(player.volume)
         isMuted = player.isMuted
-        isPlaying = player.timeControlStatus == .playing
+        isPlaying = Self.shouldPause(status: player.timeControlStatus, rate: player.rate)
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(value: 1, timescale: 4), queue: .main
         ) { [weak self] time in
@@ -85,7 +85,8 @@ final class PlaybackControlsModel {
         }
         observations = [
             player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, _ in
-                Task { @MainActor in self?.isPlaying = player.timeControlStatus == .playing }
+                let playing = Self.shouldPause(status: player.timeControlStatus, rate: player.rate)
+                Task { @MainActor in self?.isPlaying = playing }
             },
             player.observe(\.volume, options: [.new]) { [weak self] player, _ in
                 Task { @MainActor in
@@ -125,10 +126,17 @@ final class PlaybackControlsModel {
         player = nil
     }
 
+    /// 判断当前播放器是否应执行“暂停”：只要未处于 `.paused`（包含 `.playing` 与 `.waitingToPlayAtSpecifiedRate` 缓冲中）
+    /// 或 `rate > 0`，用户点暂停 / 按空格都应立即暂停，而不是再次调用 `playImmediately`。
+    nonisolated static func shouldPause(status: AVPlayer.TimeControlStatus, rate: Float) -> Bool {
+        status != .paused || rate > 0
+    }
+
     func togglePlayback() {
         guard let player else { return }
-        if player.timeControlStatus == .playing {
+        if Self.shouldPause(status: player.timeControlStatus, rate: player.rate) {
             player.pause()
+            isPlaying = false
         } else {
             playFromUser()
         }
@@ -154,7 +162,10 @@ final class PlaybackControlsModel {
     /// 逐帧步进（`,` 上一帧 / `.` 下一帧）：暂停播放并精确推进 1 帧，无法原生步进时按 1/30 秒精确跳转。
     func stepFrame(by count: Int) {
         guard count != 0, let player, let item = player.currentItem else { return }
-        if player.timeControlStatus == .playing { player.pause() }
+        if Self.shouldPause(status: player.timeControlStatus, rate: player.rate) {
+            player.pause()
+            isPlaying = false
+        }
         if (count > 0 && item.canStepForward) || (count < 0 && item.canStepBackward) {
             item.step(byCount: count)
             let approx = max(0, currentTime + Double(count) / 30.0)

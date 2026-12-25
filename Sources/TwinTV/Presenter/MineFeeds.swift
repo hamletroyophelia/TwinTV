@@ -45,7 +45,9 @@ extension FeedPresenter {
     /// 追番（type 1）/ 追剧（type 2），每页 24 条。
     static func myBangumi(type: Int) -> FeedPresenter {
         FeedPresenter { page, _ in
-            guard let mid = await AccountModel.shared.user?.mid else {
+            let cookieMid = UInt64(await BiliHTTP.shared.cookies.userID)
+            let resolvedMid = await AccountModel.shared.user?.mid ?? cookieMid
+            guard let mid = resolvedMid, mid > 0 else {
                 throw BiliError(message: tr("wiliwili/home/common/no_login"), code: -101)
             }
             let result = try await BiliAPI.getMyBangumi(mid: mid, type: type, pn: page)

@@ -109,6 +109,30 @@ import Testing
         #expect(lists.phase == .offline(page: 1))
     }
 
+    @Test func 未开播关注接口走userFollowing并识别room_cover与totalPage翻页() throws {
+        #expect(BiliAPI.followedOfflineList.hasSuffix("/xlive/web-ucenter/user/following"))
+        let page = try JSONDecoder().decode(LiveFollowPage.self, from: Data(#"""
+        {
+          "list": [
+            {"roomid": 101, "uid": 1, "uname": "离线主播", "title": "休息中", "live_status": 0,
+             "room_cover": "https://example.com/rc.jpg", "area_name_v2": "单机游戏"}
+          ],
+          "count": 25,
+          "live_count": 5,
+          "totalPage": 2
+        }
+        """#.utf8))
+        #expect(page.rooms.count == 1)
+        #expect(page.rooms[0].cover == "https://example.com/rc.jpg")
+        #expect(page.rooms[0].areaName == "单机游戏")
+        #expect(page.totalPage == 2)
+
+        var lists = FollowedLiveLists()
+        lists.phase = .offline(page: 1)
+        lists.take(page)
+        #expect(lists.phase == .offline(page: 2))
+    }
+
     private static func room(_ json: String) throws -> LiveRoom {
         try JSONDecoder().decode(LiveRoom.self, from: Data(json.utf8))
     }

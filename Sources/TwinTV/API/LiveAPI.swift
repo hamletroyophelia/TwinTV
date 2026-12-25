@@ -20,8 +20,8 @@ struct LiveRoom: Decodable, Sendable, Hashable {
 
     enum CodingKeys: String, CodingKey {
         case roomid, room_id, id, uid, title, uname, online
-        case cover, user_cover, cover_from_user, system_cover, keyframe, face
-        case area_name, area_v2_name, area_v2_parent_name
+        case cover, room_cover, user_cover, cover_from_user, system_cover, keyframe, face
+        case area_name, area_name_v2, area_v2_name, area_v2_parent_name
         case watched_show, live_status
     }
     enum ShowKeys: String, CodingKey { case text_large }
@@ -36,12 +36,14 @@ struct LiveRoom: Decodable, Sendable, Hashable {
         online = c.int(.online)
         face = c.string(.face)
         cover = c.string(.cover)
+        if cover.isEmpty { cover = c.string(.room_cover) }
         if cover.isEmpty { cover = c.string(.user_cover) }
         if cover.isEmpty { cover = c.string(.cover_from_user) }
         if cover.isEmpty { cover = c.string(.system_cover) }
         if cover.isEmpty { cover = c.string(.keyframe) }
         if cover.isEmpty { cover = face }
         areaName = c.string(.area_v2_name)
+        if areaName.isEmpty { areaName = c.string(.area_name_v2) }
         if areaName.isEmpty { areaName = c.string(.area_name) }
         if areaName.isEmpty { areaName = c.string(.area_v2_parent_name) }
         if let w = try? c.nestedContainer(keyedBy: ShowKeys.self, forKey: .watched_show) {
@@ -57,14 +59,19 @@ struct LiveFollowPage: Decodable, Sendable {
     var rooms: [LiveRoom]
     var count: Int
     var liveCount: Int
+    /// 服务端返回的原始条数（用于按 `liveStatus` 过滤后仍准确判断是否还有下一页）。
+    var rawCount: Int
+    var totalPage: Int
 
-    init(rooms: [LiveRoom] = [], count: Int = 0, liveCount: Int = 0) {
+    init(rooms: [LiveRoom] = [], count: Int = 0, liveCount: Int = 0, rawCount: Int? = nil, totalPage: Int = 0) {
         self.rooms = rooms
         self.count = count
         self.liveCount = liveCount
+        self.rawCount = rawCount ?? rooms.count
+        self.totalPage = totalPage
     }
 
-    enum CodingKeys: String, CodingKey { case rooms, list, count, live_count }
+    enum CodingKeys: String, CodingKey { case rooms, list, count, live_count, totalPage }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         var rooms: [LiveRoom] = c.list(.rooms)
@@ -72,6 +79,8 @@ struct LiveFollowPage: Decodable, Sendable {
         self.rooms = rooms.map { var room = $0; room.following = true; return room }
         count = c.int(.count)
         liveCount = c.int(.live_count)
+        rawCount = self.rooms.count
+        totalPage = c.int(.totalPage)
     }
 }
 
@@ -115,7 +124,8 @@ struct FollowedLiveLists: Sendable {
         case .offline(let n):
             appendUnique(page.rooms, liveSide: false)
             if page.count > 0 { offlineTotal = page.count }
-            phase = page.rooms.count < Self.pageSize ? .done : .offline(page: n + 1)
+            let hasMore = page.totalPage > 0 ? n < page.totalPage : page.rawCount >= Self.pageSize
+            phase = hasMore ? .offline(page: n + 1) : .done
         }
     }
 
@@ -265,8 +275,8 @@ extension BiliAPI {
     static let roomPlayInfo = liveBase + "/xlive/web-room/v2/index/getRoomPlayInfo"
     /// 我关注的、正在直播（含轮播）。Cookie，未登录为 -101。
     static let followedLiveList = liveBase + "/xlive/web-ucenter/v1/xfetter/GetWebList"
-    /// 我关注的、当前没开播。
-    static let followedOfflineList = liveBase + "/xlive/web-ucenter/v1/xfetter/GetUnLiveList"
+    /// 我关注的全部主播（含未开播，`live_status == 0`）。原 `GetUnLiveList` 已 404 下线。
+    static let followedOfflineList = liveBase + "/xlive/web-ucenter/user/following"
 
     /// 直播推荐（含关注的主播），对应上游 `get_live_recommend`，需要 APP 签名。
     static func getLiveRecommend(page: Int) async throws -> LiveFeed {
@@ -280,13 +290,17 @@ extension BiliAPI {
     /// 关注列表里正在直播的一页。顺序保持接口原样。
     static func getFollowedLive(page: Int, pageSize: Int = FollowedLiveLists.pageSize) async throws -> LiveFollowPage {
         try await BiliHTTP.shared.getResult(
-            followedLiveList, [("page", String(page)), ("page_size", String(pageSize))])
+            followedLiveList, [("page", String(page)), ("page_size", String(pageSize)), ("hit_ab", "true")])
     }
 
-    /// 关注列表里暂未开播的一页。
+    /// 关注列表里暂未开播的一页（通过 `/xlive/web-ucenter/user/following` 过滤 `liveStatus == 0`）。
     static func getFollowedOffline(page: Int, pageSize: Int = FollowedLiveLists.pageSize) async throws -> LiveFollowPage {
-        try await BiliHTTP.shared.getResult(
-            followedOfflineList, [("page", String(page)), ("page_size", String(pageSize))])
+        var result: LiveFollowPage = try await BiliHTTP.shared.getResult(
+            followedOfflineList,
+            [("page", String(page)), ("page_size", String(pageSize)), ("ignoreRecord", "1"), ("hit_ab", "true")])
+        result.rooms = result.rooms.filter { $0.liveStatus == 0 }
+        result.count = max(0, result.count - result.liveCount)
+        return result
     }
 
     /// 直播间播放信息，对应上游 `get_live_room_play_info`。

@@ -80,6 +80,7 @@ extension BiliAPI {
             init(from decoder: Decoder) throws { list = (try decoder.container(keyedBy: CodingKeys.self)).list(.list) }
         }
         let mid = await BiliHTTP.shared.cookies.userID
+        guard !mid.isEmpty, mid != "0" else { throw BiliError(message: tr("wiliwili/home/common/no_login"), code: -101) }
         let w: W = try await BiliHTTP.shared.getResult(
             collectionListAll, [("up_mid", mid), ("type", "2"), ("rid", String(aid))])
         return w.list

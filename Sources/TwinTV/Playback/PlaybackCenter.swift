@@ -132,6 +132,13 @@ final class PlaybackMenuState: ObservableObject {
         return false
     }
 
+    /// 当浮层（如命令面板、搜索页）关闭时兜底复位 `typing`，防止文本框卸载未触发结束编辑通知导致单键快捷键失效。
+    func clearTypingIfNoTextResponder() {
+        if !(NSApp.keyWindow?.firstResponder is NSText) {
+            typing = false
+        }
+    }
+
     private var observers: [NSObjectProtocol] = []
 
     private init() {
@@ -153,8 +160,14 @@ final class PlaybackMenuState: ObservableObject {
         for name in endNames {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    let stillEditing = NSApp.keyWindow?.firstResponder is NSText
-                    self?.typing = stillEditing
+                    // textDidEndEditingNotification 在 AppKit 尚未切换 firstResponder 时触发，
+                    // 先立刻复位 typing，再在下一轮主线程事件循环检查是否焦到了另一个文本框。
+                    self?.typing = false
+                    DispatchQueue.main.async { [weak self] in
+                        if NSApp.keyWindow?.firstResponder is NSText {
+                            self?.typing = true
+                        }
+                    }
                 }
             })
         }

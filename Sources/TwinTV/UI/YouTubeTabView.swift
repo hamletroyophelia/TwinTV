@@ -700,17 +700,9 @@ extension VideoCardItem {
 }
 
 extension FeedPresenter {
-    /// YouTube 热点流：优先走官方 `FEtrending` 趋势页，若地区受限返回空则平滑降级为高热度话题聚合。
+    /// YouTube 热点流：YouTube 已下线旧版 `FEtrending`（返回 400 INVALID_ARGUMENT），直接并发聚合高热度最新视频流。
     static func youtubeTrending(language: String) -> FeedPresenter {
-        FeedPresenter { page, _ in
-            if page == 1, let trending = try? await YouTubeAPI.browse("FEtrending"), !trending.videos.isEmpty {
-                let items = trending.videos.map { video -> VideoCardItem in
-                    var card = VideoCardItem(youtube: video)
-                    if card.reason.isEmpty { card.reason = "热点趋势" }
-                    return card
-                }
-                return FeedPage(items: items, noMore: true)
-            }
+        FeedPresenter { _, _ in
             let queries = YouTubeSectionView.ChartCategory.all.queries(language)
             let lists = await withTaskGroup(of: (Int, [YouTubeVideo]).self) { group in
                 for (i, q) in queries.enumerated() {
@@ -732,6 +724,9 @@ extension FeedPresenter {
                     items.append(card)
                 }
                 round += 1
+            }
+            if items.isEmpty {
+                throw BiliError(message: "YouTube 热点加载失败，请检查网络连接后重试", code: -1)
             }
             return FeedPage(items: items, noMore: true)
         }
@@ -761,6 +756,9 @@ extension FeedPresenter {
                     items.append(card)
                 }
                 round += 1
+            }
+            if items.isEmpty {
+                throw BiliError(message: "YouTube 排行榜加载失败，请检查网络连接后重试", code: -1)
             }
             return FeedPage(items: items, noMore: true)
         }

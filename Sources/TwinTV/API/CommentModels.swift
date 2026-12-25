@@ -47,9 +47,11 @@ struct Comment: Decodable, Sendable, Hashable, Identifiable {
 
     var id: UInt64 { rpid }
 
+    struct Picture: Decodable {
+        var img_src: String?
+    }
     enum CodingKeys: String, CodingKey { case rpid, ctime, member, content, replies, rcount, like, action, reply_control }
     enum ContentKeys: String, CodingKey { case message, pictures }
-    enum PictureKeys: String, CodingKey { case img_src }
     enum ControlKeys: String, CodingKey { case location, sub_reply_entry_text }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -58,12 +60,8 @@ struct Comment: Decodable, Sendable, Hashable, Identifiable {
         member = try c.decode(CommentMember.self, forKey: .member)
         if let content = try? c.nestedContainer(keyedBy: ContentKeys.self, forKey: .content) {
             message = content.string(.message)
-            if var pics = try? content.nestedUnkeyedContainer(forKey: .pictures) {
-                while !pics.isAtEnd {
-                    if let p = try? pics.nestedContainer(keyedBy: PictureKeys.self) { pictures.append(p.string(.img_src)) }
-                    else { _ = try? pics.decode(Bool.self) }
-                }
-            }
+            let pics: [Picture] = content.list(.pictures)
+            pictures = pics.compactMap(\.img_src).filter { !$0.isEmpty }
         }
         replies = c.list(.replies)
         rcount = c.int(.rcount)
@@ -123,11 +121,14 @@ struct CommentPage: Decodable, Sendable {
     var topReplies: [Comment] = []
     var allCount = 0
     var next = 0
+    /// WBI 评论接口的新版游标（`cursor.pagination_reply.next_offset`）。
+    var nextOffset = ""
     var isEnd = true
     var upperMid: UInt64 = 0
 
     enum CodingKeys: String, CodingKey { case replies, top_replies, cursor, upper }
-    enum CursorKeys: String, CodingKey { case all_count, next, is_end }
+    enum CursorKeys: String, CodingKey { case all_count, next, is_end, pagination_reply }
+    enum PaginationKeys: String, CodingKey { case next_offset }
     enum UpperKeys: String, CodingKey { case mid }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -137,6 +138,9 @@ struct CommentPage: Decodable, Sendable {
             allCount = cur.int(.all_count)
             next = cur.int(.next)
             isEnd = cur.bool(.is_end)
+            if let pr = try? cur.nestedContainer(keyedBy: PaginationKeys.self, forKey: .pagination_reply) {
+                nextOffset = pr.string(.next_offset)
+            }
         }
         if let up = try? c.nestedContainer(keyedBy: UpperKeys.self, forKey: .upper) { upperMid = up.uint64(.mid) }
         // 与上游一致：标记置顶评论与 UP 主评论。
@@ -154,13 +158,46 @@ struct CommentPage: Decodable, Sendable {
 }
 
 extension BiliAPI {
-    static let comment = apiBase + "/x/v2/reply/main"
+    static let comment = apiBase + "/x/v2/reply/wbi/main"
 
-    /// 评论列表，对应上游 `get_comment(oid, next, mode, type)`。
+    /// 构造 WBI 评论接口所需的 `pagination_str` 参数 JSON。
+    static func commentPaginationJSON(offset: String) -> String {
+        let payload = ["offset": offset]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+            let text = String(data: data, encoding: .utf8)
+        else { return #"{"offset":""}"# }
+        return text
+    }
+
+    /// 评论列表（WBI 签名 + `pagination_str` 游标分页）。
     /// - mode：3 热门，2 按时间；type：1 视频。
-    static func getComments(oid: UInt64, next: Int, mode: Int, type: Int = 1) async throws -> CommentPage {
-        try await BiliHTTP.shared.getResult(
+    static func getComments(oid: UInt64, paginationOffset: String, mode: Int, type: Int = 1) async throws -> CommentPage {
+        try await BiliHTTP.shared.getResultWithWbi(
             comment,
-            [("mode", String(mode)), ("next", String(next)), ("oid", String(oid)), ("plat", "1"), ("type", String(type))])
+            [
+                ("mode", String(mode)),
+                ("oid", String(oid)),
+                ("pagination_str", commentPaginationJSON(offset: paginationOffset)),
+                ("plat", "1"),
+                ("type", String(type)),
+                ("web_location", "1315875"),
+            ])
+    }
+
+    /// 兼容旧签名：第 1 页（`next == 0`）自动走 `pagination_str`，后续页带 `next` 并走 WBI 签名。
+    static func getComments(oid: UInt64, next: Int, mode: Int, type: Int = 1) async throws -> CommentPage {
+        if next == 0 {
+            return try await getComments(oid: oid, paginationOffset: "", mode: mode, type: type)
+        }
+        return try await BiliHTTP.shared.getResultWithWbi(
+            comment,
+            [
+                ("mode", String(mode)),
+                ("next", String(next)),
+                ("oid", String(oid)),
+                ("plat", "1"),
+                ("type", String(type)),
+                ("web_location", "1315875"),
+            ])
     }
 }

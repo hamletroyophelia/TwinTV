@@ -48,18 +48,50 @@ extension BiliAPI {
     ///   - hostMid: 传 nil 拉取全部关注的动态流；传具体 mid 拉取该 UP 主的帖子。
     ///   - offset: 分页游标，第一页传空字符串。
     static func getDynamicPosts(hostMid: UInt64? = nil, offset: String = "") async throws -> CommunityPostPage {
+        await BiliHTTP.shared.ensureBuvid()
         let url: String
-        var params: [(String, String)] = [("features", "itemOpusStyle")]
+        let headers: [String: String]
+        var baseParams: [(String, String)] = [
+            ("features", "itemOpusStyle"),
+            ("timezone_offset", "-480"),
+            ("dm_img_list", "[]"),
+            ("dm_img_str", "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ"),
+            ("dm_cover_img_str", "QU5HTEUgKEFwcGxlLCBBTkdMRSBNZXRhbCBSZW5kZXJlcjogQXBwbGUgTTIsIFVuc3BlY2lmaWVkIFZlcnNpb24pR29vZ2xlIEluYy4gKEFwcGxlKQ"),
+            ("dm_img_inter", "{\"ds\":[],\"wh\":[0,0,0],\"of\":[0,0,0]}"),
+        ]
         if let hostMid, hostMid > 0 {
             url = dynamicSpaceFeed
-            params.append(("host_mid", String(hostMid)))
+            baseParams.append(("host_mid", String(hostMid)))
+            baseParams.append(("web_location", "333.999"))
+            headers = BiliHTTP.browserHeaders(
+                referer: "https://space.bilibili.com/\(hostMid)/dynamic",
+                origin: "https://space.bilibili.com"
+            )
         } else {
             url = dynamicAllFeed
-            params.append(("type", "all"))
+            baseParams.append(("type", "all"))
+            baseParams.append(("web_location", "333.1365"))
+            headers = BiliHTTP.browserHeaders(
+                referer: "https://t.bilibili.com/",
+                origin: "https://t.bilibili.com"
+            )
         }
-        if !offset.isEmpty { params.append(("offset", offset)) }
-        let data = try await BiliHTTP.shared.get(url, params)
-        return parseBiliDynamicPosts(data)
+
+        // 单页若全是纯视频投稿（DYNAMIC_TYPE_AV）被过滤掉，最多自动向后翻 3 页，避免误判为“暂无图文动态”。
+        var currentOffset = offset
+        var lastPage = CommunityPostPage(items: [], nextCursor: nil, hasMore: false)
+        for _ in 0..<3 {
+            var params = baseParams
+            if !currentOffset.isEmpty { params.append(("offset", currentOffset)) }
+            let data = try await BiliHTTP.shared.getWithWbi(url, params, headers: headers)
+            try BiliHTTP.validateEnvelope(data)
+            let page = parseBiliDynamicPosts(data)
+            lastPage = page
+            if !page.items.isEmpty || !page.hasMore { return page }
+            guard let next = page.nextCursor, !next.isEmpty, next != currentOffset else { return page }
+            currentOffset = next
+        }
+        return lastPage
     }
 
     /// 纯解析函数：从 `/x/polymer/web-dynamic/v1/feed/(all|space)` JSON 抽取图文、文字、转发、专栏动态。
@@ -296,8 +328,11 @@ extension YouTubeAPI {
         var posts: [CommunityPost] = []
         var seen = Set<String>()
         var continuation: String?
+        let skipContinuationKeys: Set<String> = [
+            "header", "topbar", "engagementPanel", "showEngagementPanelEndpoint",
+        ]
 
-        func walk(_ node: Any) {
+        func walk(_ node: Any, allowContinuation: Bool) {
             if let dict = node as? [String: Any] {
                 if let postDict = dict["backstagePostRenderer"] as? [String: Any] {
                     if let post = parseBackstagePost(postDict, fallbackChannelID: fallbackChannelID),
@@ -306,7 +341,8 @@ extension YouTubeAPI {
                         posts.append(post)
                     }
                 }
-                if continuation == nil,
+                if allowContinuation,
+                   continuation == nil,
                    let cont = dict["continuationItemRenderer"] as? [String: Any],
                    let ep = cont["continuationEndpoint"] as? [String: Any],
                    let cmd = ep["continuationCommand"] as? [String: Any],
@@ -314,12 +350,14 @@ extension YouTubeAPI {
                 {
                     continuation = token
                 }
-                for value in dict.values { walk(value) }
+                for (key, value) in dict {
+                    walk(value, allowContinuation: allowContinuation && !skipContinuationKeys.contains(key))
+                }
             } else if let array = node as? [Any] {
-                for element in array { walk(element) }
+                for element in array { walk(element, allowContinuation: allowContinuation) }
             }
         }
-        walk(json)
+        walk(json, allowContinuation: true)
         return CommunityPostPage(items: posts, nextCursor: continuation, hasMore: continuation != nil)
     }
 

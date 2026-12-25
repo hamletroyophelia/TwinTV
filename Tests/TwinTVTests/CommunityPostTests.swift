@@ -296,4 +296,116 @@ struct CommunityPostTests {
         #expect(byID["c2"]?.author == "Bob")
         #expect(byID["c2"]?.text == "Legacy comment")
     }
+
+    @Test("BiliHTTP.validateEnvelope 放行 code=0 并对 -352/-101 抛 BiliError")
+    func validateBiliEnvelope() throws {
+        let okData = Data(#"{"code":0,"message":"0","data":{"items":[]}}"#.utf8)
+        try BiliHTTP.validateEnvelope(okData)
+
+        let riskData = Data(#"{"code":-352,"message":"风控校验失败"}"#.utf8)
+        do {
+            try BiliHTTP.validateEnvelope(riskData)
+            Issue.record("预期抛出 -352 BiliError")
+        } catch let err as BiliError {
+            #expect(err.code == -352)
+            #expect(err.message == "风控校验失败")
+        }
+
+        let noLoginData = Data(#"{"code":-101,"msg":"账号未登录"}"#.utf8)
+        do {
+            try BiliHTTP.validateEnvelope(noLoginData)
+            Issue.record("预期抛出 -101 BiliError")
+        } catch let err as BiliError {
+            #expect(err.code == -101)
+            #expect(err.message == "账号未登录")
+        }
+
+        let headers = BiliHTTP.browserHeaders(
+            referer: "https://space.bilibili.com/946974/dynamic",
+            origin: "https://space.bilibili.com"
+        )
+        #expect(headers["User-Agent"]?.contains("Chrome/") == true)
+        #expect(headers["Referer"] == "https://space.bilibili.com/946974/dynamic")
+        #expect(headers["Origin"] == "https://space.bilibili.com")
+    }
+
+    @Test("CommunityPostPresenter 遇接口报错进入 error 状态而非卡死在加载中")
+    @MainActor
+    func communityPostPresenterSurfacesError() async {
+        let presenter = CommunityPostPresenter { _ in
+            throw BiliError(message: "风控校验失败", code: -352)
+        }
+        #expect(presenter.state == .idle)
+        presenter.loadIfNeeded()
+        for _ in 0..<50 {
+            if case .error = presenter.state { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(presenter.state == .error("风控校验失败"))
+        #expect(presenter.isRefreshing == false)
+    }
+
+    @Test("FeedPresenter 首次 loadIfNeeded 正确加载并脱离 idle 骨架态")
+    @MainActor
+    func feedPresenterLoadsFromIdle() async {
+        let presenter = FeedPresenter(unfiltered: true) { _, _ in
+            FeedPresenter.FeedPage(
+                items: [
+                    VideoCardItem(
+                        id: "dyn-1", cover: nil, title: "动态视频", author: "UP",
+                        viewCount: "100", danmakuCount: "5", rightBottomBadge: "03:00",
+                        reason: "", promotionMark: nil, target: .video(bvid: "BV1xx411c7mD"))
+                ],
+                noMore: true
+            )
+        }
+        #expect(presenter.state == .idle)
+        presenter.loadIfNeeded()
+        for _ in 0..<50 {
+            if presenter.state == .loaded { break }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(presenter.state == .loaded)
+        #expect(presenter.items.count == 1)
+    }
+
+    @Test("YouTubeAPI.parseCommunityPosts 忽略 header/showEngagementPanelEndpoint 里的 continuation token")
+    func parseYouTubePostsSkipsHeaderContinuation() {
+        let json: [String: Any] = [
+            "header": [
+                "pageHeaderRenderer": [
+                    "showEngagementPanelEndpoint": [
+                        "continuationItemRenderer": [
+                            "continuationEndpoint": [
+                                "continuationCommand": ["token": "WRONG_ABOUT_POPUP_TOKEN"],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+            "contents": [
+                "items": [
+                    [
+                        "backstagePostRenderer": [
+                            "postId": "UgkxRealPost",
+                            "authorText": ["simpleText": "MrBeast"],
+                            "contentText": ["simpleText": "Hello"],
+                        ],
+                    ],
+                    [
+                        "continuationItemRenderer": [
+                            "continuationEndpoint": [
+                                "continuationCommand": ["token": "REAL_POSTS_FEED_TOKEN"],
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+        ]
+        for _ in 0..<20 {
+            let page = YouTubeAPI.parseCommunityPosts(json, fallbackChannelID: "UCX6OQ3DkcsbYNE6H8uQQuVA")
+            #expect(page.nextCursor == "REAL_POSTS_FEED_TOKEN")
+            #expect(page.items.count == 1)
+        }
+    }
 }

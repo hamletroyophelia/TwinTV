@@ -127,6 +127,7 @@ struct HomeHotsView: View {
     @State private var weeklyIssues: [WeeklyIssue] = []
     @State private var weeklyNumber = 0
     @State private var weekly: FeedPresenter?
+    @State private var weeklyError: String?
     @State private var hotTopics: [SearchHot] = []
     @State private var selectedHotTopic: String?
     @State private var hotTopicFeed: FeedPresenter?
@@ -154,8 +155,18 @@ struct HomeHotsView: View {
                 case .rank:
                     VideoGridView(presenter: rank, onSelect: onSelect).id(rankZone)
                 case .weekly:
-                    if let weekly { VideoGridView(presenter: weekly, onSelect: onSelect).id(weeklyNumber) }
-                    else { TwinSkeletonGrid() }
+                    if let weekly {
+                        VideoGridView(presenter: weekly, onSelect: onSelect).id(weeklyNumber)
+                    } else if let weeklyError {
+                        TwinEmptyState(
+                            systemImage: "exclamationmark.triangle",
+                            message: weeklyError,
+                            actionTitle: tr("wiliwili/home/common/refresh")
+                        ) { Task { await loadWeeklyIssues() } }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        TwinSkeletonGrid()
+                    }
                 case .history:
                     VideoGridView(presenter: history, onSelect: onSelect)
                 }
@@ -228,10 +239,24 @@ struct HomeHotsView: View {
         .task(id: tab) {
             // 每周必看：先取期数列表，默认最新一期（与 wiliwili 一致）。
             guard tab == .weekly, weeklyIssues.isEmpty else { return }
-            if let list = try? await BiliAPI.getHotsWeeklyList(), let latest = list.first {
+            await loadWeeklyIssues()
+        }
+    }
+
+    private func loadWeeklyIssues() async {
+        weeklyError = nil
+        do {
+            let list = try await BiliAPI.getHotsWeeklyList()
+            guard !Task.isCancelled else { return }
+            if let latest = list.first {
                 weeklyIssues = list
                 weeklyNumber = latest.number
+            } else {
+                weeklyError = "暂无每周必看期数"
             }
+        } catch {
+            guard !error.isCancellation else { return }
+            weeklyError = error.twinUserMessage
         }
     }
 

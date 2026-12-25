@@ -22,20 +22,52 @@ final class PassivePlayerView: AVPlayerView {
         super.init(frame: frameRect)
         // 关闭系统视频帧分析（实况文本 / 视觉查找 / 主体抠图），避免 macOS 后台反复唤醒 mediaanalysisd 吃满 CPU。
         allowsVideoFrameAnalysis = false
+        disableInternalClickRecognizers()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
         allowsVideoFrameAnalysis = false
+        disableInternalClickRecognizers()
+    }
+
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        disableInternalClickRecognizers()
+    }
+
+    override func layout() {
+        super.layout()
+        disableInternalClickRecognizers()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
+            disableInternalClickRecognizers()
             Self.register(self)
         } else {
             Self.unregister(self)
         }
+    }
+
+    /// 禁用 AVPlayerView 私有内部容器视图（如 macOS 27+ 的 `AVDesktopPlayerViewContentView`）上的
+    /// `NSClickGestureRecognizer`（其 `delaysPrimaryMouseButtonEvents = YES` 会吞掉 `contentOverlayView`
+    /// 内浮动暂停按钮与单击画面的点击事件）。遍历时跳过 `contentOverlayView` 及其子树，保留我们自己的控件手势。
+    func disableInternalClickRecognizers() {
+        let overlay = contentOverlayView
+        func walk(_ view: NSView) {
+            if view === overlay { return }
+            for recognizer in view.gestureRecognizers where recognizer is NSClickGestureRecognizer {
+                if recognizer.isEnabled { recognizer.isEnabled = false }
+                if recognizer.delaysPrimaryMouseButtonEvents { recognizer.delaysPrimaryMouseButtonEvents = false }
+                if recognizer.delaysSecondaryMouseButtonEvents { recognizer.delaysSecondaryMouseButtonEvents = false }
+            }
+            for subview in view.subviews {
+                walk(subview)
+            }
+        }
+        walk(self)
     }
 
     deinit {

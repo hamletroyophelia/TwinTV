@@ -109,4 +109,164 @@ struct YouTubeOptimizationTests {
         UserDefaults.standard.removeObject(forKey: key)
         #expect(PlayerPreferences.action(for: .doubleClick) == .fullScreen)
     }
+
+    @Test("extractJSONObject 正确从 watch HTML 中提取 ytInitialData（含嵌套花括号与转义引号）")
+    func extractJSONObjectParsesWatchInitialData() throws {
+        let html = """
+            <html><script>var ytInitialData = {"contents":{"title":"hello {world} \\"ok\\""},"count":42};</script></html>
+            """
+        let obj = try #require(YouTubeAPI.extractJSONObject(from: html, after: "var ytInitialData ="))
+        #expect((obj["count"] as? Int) == 42)
+        let contents = try #require(obj["contents"] as? [String: Any])
+        #expect((contents["title"] as? String) == "hello {world} \"ok\"")
+    }
+
+    @Test("parsePage 忽略 header chipBar 与频道简介弹窗里的 continuation，只取列表分页 token")
+    func parsePageSkipsHeaderAndChipContinuations() {
+        let json: [String: Any] = [
+            "header": [
+                "searchHeaderRenderer": [
+                    "chipBar": [
+                        "chipCloudRenderer": [
+                            "chips": [[
+                                "chipCloudChipRenderer": [
+                                    "navigationEndpoint": [
+                                        "continuationCommand": ["token": "WRONG_CHIP_TOKEN"]
+                                    ]
+                                ]
+                            ]]
+                        ]
+                    ]
+                ],
+                "pageHeaderRenderer": [
+                    "content": [
+                        "showEngagementPanelEndpoint": [
+                            "engagementPanel": [
+                                "continuationItemRenderer": [
+                                    "continuationEndpoint": [
+                                        "continuationCommand": ["token": "WRONG_ABOUT_TOKEN"]
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+            ],
+            "contents": [
+                "richGridRenderer": [
+                    "header": [
+                        "chipBarViewModel": [
+                            "chips": [[
+                                "continuationCommand": ["token": "WRONG_SORT_TOKEN"]
+                            ]]
+                        ]
+                    ],
+                    "contents": [
+                        [
+                            "continuationItemRenderer": [
+                                "continuationEndpoint": [
+                                    "continuationCommand": ["token": "REAL_PAGE_TOKEN"]
+                                ]
+                            ]
+                        ]
+                    ],
+                ]
+            ],
+        ]
+        let page = YouTubeAPI.parsePage(json)
+        #expect(page.continuation == "REAL_PAGE_TOKEN")
+    }
+
+    @Test("parseLockup 正确区分频道页单行元数据、相关推荐双行元数据与直播徽标")
+    func parseLockupHandlesChannelSingleRowAndLiveBadge() {
+        let json: [String: Any] = [
+            "contents": [
+                [
+                    "lockupViewModel": [
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "contentId": "hUYP14z7zOQ",
+                        "contentImage": [
+                            "thumbnailViewModel": [
+                                "image": ["sources": [["url": "//i.ytimg.com/vi/hUYP14z7zOQ/hq720.jpg"]]],
+                                "overlays": [[
+                                    "thumbnailBadgeViewModel": [
+                                        "text": "23:06",
+                                        "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT",
+                                    ]
+                                ]],
+                            ]
+                        ],
+                        "metadata": [
+                            "lockupMetadataViewModel": [
+                                "title": ["content": "现实版电子游戏！"],
+                                "metadata": [
+                                    "contentMetadataViewModel": [
+                                        "metadataRows": [[
+                                            "metadataParts": [
+                                                ["text": ["content": "7175万次观看"]],
+                                                ["text": ["content": "8天前"]],
+                                            ]
+                                        ]]
+                                    ]
+                                ],
+                            ]
+                        ],
+                    ]
+                ],
+                [
+                    "lockupViewModel": [
+                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
+                        "contentId": "live1234567",
+                        "contentImage": [
+                            "thumbnailViewModel": [
+                                "image": ["sources": [["url": "https://i.ytimg.com/vi/live1234567/hq720.jpg"]]],
+                                "overlays": [[
+                                    "thumbnailBadgeViewModel": [
+                                        "text": "直播",
+                                        "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE",
+                                    ]
+                                ]],
+                            ]
+                        ],
+                        "metadata": [
+                            "lockupMetadataViewModel": [
+                                "title": ["content": "24/7 Lofi Stream"],
+                                "image": [
+                                    "decoratedAvatarViewModel": [
+                                        "browseEndpoint": ["browseId": "UCSJ4gkVC6NrvII8umztf0Ow"]
+                                    ]
+                                ],
+                                "metadata": [
+                                    "contentMetadataViewModel": [
+                                        "metadataRows": [
+                                            ["metadataParts": [["text": ["content": "Lofi Girl"]]]],
+                                            ["metadataParts": [["text": ["content": "2.1万人正在观看"]]]],
+                                        ]
+                                    ]
+                                ],
+                            ]
+                        ],
+                    ]
+                ],
+            ]
+        ]
+
+        let page = YouTubeAPI.parsePage(json)
+        #expect(page.videos.count == 2)
+
+        let channelVideo = page.videos.first { $0.id == "hUYP14z7zOQ" }
+        #expect(channelVideo?.channel == "")
+        #expect(channelVideo?.views == "7175万次观看")
+        #expect(channelVideo?.published == "8天前")
+        #expect(channelVideo?.duration == "23:06")
+        #expect(channelVideo?.thumbnail == "https://i.ytimg.com/vi/hUYP14z7zOQ/hq720.jpg")
+        #expect(channelVideo?.isLive == false)
+
+        let liveVideo = page.videos.first { $0.id == "live1234567" }
+        #expect(liveVideo?.channel == "Lofi Girl")
+        #expect(liveVideo?.channelID == "UCSJ4gkVC6NrvII8umztf0Ow")
+        #expect(liveVideo?.views == "2.1万人正在观看")
+        #expect(liveVideo?.isLive == true)
+        #expect(liveVideo?.duration == "")
+    }
 }

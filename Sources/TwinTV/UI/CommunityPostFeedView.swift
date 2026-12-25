@@ -152,7 +152,7 @@ struct CommunityPostFeedView: View {
                 .zIndex(2)
             }
         }
-        .onAppear { presenter.loadIfNeeded() }
+        .task(id: ObjectIdentifier(presenter)) { presenter.loadIfNeeded() }
     }
 
     private func postCard(_ post: CommunityPost) -> some View {

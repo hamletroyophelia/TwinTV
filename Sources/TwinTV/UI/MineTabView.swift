@@ -125,6 +125,8 @@ struct FavoriteFoldersView: View {
     let type: Int
     let onSelect: (VideoCardItem) -> Void
     @State private var folders: [FavoriteFolder] = []
+    @State private var isLoading = false
+    @State private var loaded = false
     @State private var error: String?
     @State private var opened: FavoriteFolder?
     @State private var openedFeed: FeedPresenter?
@@ -157,7 +159,21 @@ struct FavoriteFoldersView: View {
                     }
                 }
                 .padding(TwinSpacing.xl)
-                if let error { Text(error).foregroundStyle(TwinTheme.fontGrey) }
+            }
+            .overlay {
+                if folders.isEmpty {
+                    if isLoading {
+                        ProgressView()
+                    } else if let error {
+                        TwinEmptyState(
+                            systemImage: "exclamationmark.triangle",
+                            message: error,
+                            actionTitle: tr("wiliwili/home/common/refresh")
+                        ) { Task { await load(force: true) } }
+                    } else if loaded {
+                        TwinEmptyState(message: type == 1 ? "暂无收藏夹" : "暂无订阅合集")
+                    }
+                }
             }
             .task { await load() }
         }
@@ -175,11 +191,19 @@ struct FavoriteFoldersView: View {
         }
     }
 
-    private func load() async {
-        guard folders.isEmpty, let mid = AccountModel.shared.user?.mid else { return }
+    private func load(force: Bool = false) async {
+        guard force || folders.isEmpty else { return }
+        let cookieMid = UInt64(await BiliHTTP.shared.cookies.userID)
+        let resolvedMid = AccountModel.shared.user?.mid ?? cookieMid
+        guard let mid = resolvedMid, mid > 0 else { return }
+        isLoading = true
+        error = nil
+        defer { isLoading = false }
         do {
             folders = try await BiliAPI.getFavoriteFolders(mid: mid, index: 1, num: 50, type: type).list
+            loaded = true
         } catch {
+            guard !error.isCancellation else { return }
             self.error = (error as? BiliError)?.message ?? error.localizedDescription
         }
     }

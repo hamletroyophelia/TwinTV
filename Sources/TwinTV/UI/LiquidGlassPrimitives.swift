@@ -38,10 +38,10 @@ extension View {
 
     /// 液态玻璃与镜面高光描边底板：
     /// - 播放 HDR 时（`PlayerHDRState.shared.active == true`）自动退回不采样背景的深色半透遮罩，避免高光被截断为 SDR；
-    /// - `onMedia == true` 时强制深色磨砂液态玻璃（深色半透底衬 + `.environment(\.colorScheme, .dark)`），保证浅色模式与纯白视频帧上白色图标/文字依然高对比清晰可读；
+    /// - `onMedia == true` 时在 macOS 26+ 使用 `.glassEffect(.clear)`（玻璃层固定 `.light` 外观，避免 `.dark` 外观把 `.clear` 玻璃压成实心黑底），
+    ///   不叠加实色黑底遮挡折射，同时在浅色/深色模式与纯白视频帧上都保持通透折射与白色图标高对比可读；
     /// - `onMedia == false` 时自适应系统浅色/深色外观（用于侧栏、命令面板等常规界面浮层）；
-    /// - macOS 26+ 在非 HDR 时使用系统 `.glassEffect` 并叠加镜面高光描边；
-    /// - macOS 15 使用 `.ultraThinMaterial` + 左上到右下镜面受光渐变 + 强调色边缘微光 + 悬停抬升光泽。
+    /// - macOS 15 使用 `.ultraThinMaterial` + 镜面受光渐变 + 细高光描边。
     func twinSpecularGlass<S: InsettableShape>(
         in shape: S,
         accent: Color? = nil,
@@ -105,19 +105,9 @@ private struct TwinSpecularGlassModifier<S: InsettableShape>: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if onMedia {
-            surface(content)
-                .environment(\.colorScheme, .dark)
-        } else {
-            surface(content)
-        }
-    }
-
-    @ViewBuilder
-    private func surface(_ content: Content) -> some View {
         if hdr.active {
             // HDR 安全路径：禁止背景采样模糊，仅用半透遮罩与镜面高光描边维持质感。
-            content
+            let hdrSurface = content
                 .background {
                     ZStack {
                         shape.fill(TwinTheme.scrim)
@@ -134,46 +124,61 @@ private struct TwinSpecularGlassModifier<S: InsettableShape>: ViewModifier {
                         .allowsHitTesting(false)
                 }
                 .animation(TwinMotion.hover, value: hovered)
+            if onMedia {
+                hdrSurface.environment(\.colorScheme, .dark)
+            } else {
+                hdrSurface
+            }
         } else if #available(macOS 26, *) {
-            let baseGlass: Glass = interactive ? .regular.interactive() : .regular
+            // `onMedia` 覆盖在视频/封面之上，使用 macOS 26 专为媒体浮层设计的 `.clear` 液态玻璃。
+            // 注意：macOS 26/27 下 `.glassEffect(.clear)` 在 `.colorScheme == .dark` 中会被系统压成近乎实心的纯黑，
+            // 因此仅对玻璃背景层固定 `.environment(\.colorScheme, .light)`，既让视频色彩通透折射（浅色/深色模式一致），
+            // 又不会把外层控件内的弹出菜单/设置面板强制改成浅色。
+            let baseStyle: Glass = onMedia ? .clear : .regular
+            let baseGlass: Glass = interactive ? baseStyle.interactive() : baseStyle
             let tintedGlass: Glass = {
-                if onMedia {
-                    return baseGlass.tint(Color.black.opacity(hovered ? 0.50 : 0.44))
+                if let accent {
+                    return baseGlass.tint(accent.opacity(hovered ? 0.16 : 0.10))
                 }
-                return accent.map { baseGlass.tint($0.opacity(hovered ? 0.16 : 0.10)) } ?? baseGlass
+                return baseGlass
             }()
-            content
-                .background {
-                    if onMedia {
-                        ZStack {
-                            shape.fill(Color.black.opacity(hovered ? 0.32 : 0.26))
-                            if let accent {
-                                shape.fill(accent.opacity(hovered ? 0.14 : 0.08))
-                            }
-                        }
-                        .allowsHitTesting(false)
+            if onMedia {
+                content
+                    .background {
+                        Color.clear
+                            .glassEffect(tintedGlass, in: shape)
+                            .environment(\.colorScheme, .light)
+                            .allowsHitTesting(false)
                     }
-                }
-                .glassEffect(tintedGlass, in: shape)
-                .overlay {
-                    shape
-                        .fill(specularSheen)
-                        .opacity(hovered ? 0.75 : 0.40)
-                        .allowsHitTesting(false)
-                }
-                .overlay {
-                    shape
-                        .strokeBorder(specularStroke, lineWidth: hovered ? 0.85 : 0.65)
-                        .allowsHitTesting(false)
-                }
-                .animation(TwinMotion.hover, value: hovered)
+                    .overlay {
+                        if hovered || accent != nil {
+                            shape
+                                .strokeBorder(specularStroke, lineWidth: hovered ? 0.65 : 0.5)
+                                .opacity(hovered ? 0.55 : 0.35)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .animation(TwinMotion.hover, value: hovered)
+            } else {
+                content
+                    .glassEffect(tintedGlass, in: shape)
+                    .overlay {
+                        if hovered || accent != nil {
+                            shape
+                                .strokeBorder(specularStroke, lineWidth: hovered ? 0.65 : 0.5)
+                                .opacity(hovered ? 0.55 : 0.35)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .animation(TwinMotion.hover, value: hovered)
+            }
         } else {
-            content
+            let fallback = content
                 .background {
                     ZStack {
                         shape.fill(.ultraThinMaterial)
                         if onMedia {
-                            shape.fill(Color.black.opacity(hovered ? 0.52 : 0.46))
+                            shape.fill(Color.black.opacity(hovered ? 0.24 : 0.18))
                         }
                         if let accent {
                             shape.fill(accent.opacity(hovered ? 0.14 : 0.08))
@@ -189,6 +194,11 @@ private struct TwinSpecularGlassModifier<S: InsettableShape>: ViewModifier {
                 }
                 .twinShadow(hovered ? .card : .raised)
                 .animation(TwinMotion.hover, value: hovered)
+            if onMedia {
+                fallback.environment(\.colorScheme, .dark)
+            } else {
+                fallback
+            }
         }
     }
 }

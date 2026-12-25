@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Foundation
 import Testing
@@ -170,5 +171,88 @@ struct ScrollAndShortcutTests {
         let controller = YouTubePlayerController()
         let webView = controller.ensureWebView()
         #expect(webView.configuration.preferences.isTextInteractionEnabled == false)
+    }
+
+    @Test("PlaybackControlsModel.shouldPause 在播放中、缓冲等待中或 rate > 0 时均判定为暂停")
+    func shouldPauseCoversPlayingAndWaitingStates() {
+        #expect(PlaybackControlsModel.shouldPause(status: .paused, rate: 0) == false)
+        #expect(PlaybackControlsModel.shouldPause(status: .playing, rate: 1) == true)
+        #expect(PlaybackControlsModel.shouldPause(status: .waitingToPlayAtSpecifiedRate, rate: 0) == true)
+        #expect(PlaybackControlsModel.shouldPause(status: .waitingToPlayAtSpecifiedRate, rate: 1) == true)
+        #expect(PlaybackControlsModel.shouldPause(status: .paused, rate: 1) == true)
+    }
+
+    @Test("HoldToSpeedMonitor 拦截无修饰空格键以切换播放/暂停，且遵循输入态与自定义快捷键")
+    func spacebarMonitorTogglesPlaybackAndRespectsGuards() {
+        #expect(HoldToSpeedMonitor.shouldInterceptSpacebar(shortcut: StoredShortcut(key: " ", modifiers: [])) == true)
+        #expect(HoldToSpeedMonitor.shouldInterceptSpacebar(shortcut: StoredShortcut(key: " ", modifiers: [.command])) == false)
+        #expect(HoldToSpeedMonitor.shouldInterceptSpacebar(shortcut: StoredShortcut(key: "k", modifiers: [])) == false)
+        #expect(HoldToSpeedMonitor.shouldInterceptSpacebar(shortcut: nil) == false)
+
+        let state = PlaybackMenuState.shared
+        let savedTyping = state.typing
+        let savedOverlay = state.overlayBlockingShortcuts
+        let savedShortcut = UserDefaults.standard.object(forKey: ShortcutCommand.playPause.key)
+        let owner = NSObject()
+        let player = AVPlayer()
+        let controls = PlaybackControlsModel()
+        defer {
+            controls.detach()
+            PlaybackCenter.shared.release(owner: owner)
+            state.typing = savedTyping
+            state.overlayBlockingShortcuts = savedOverlay
+            if let savedShortcut {
+                UserDefaults.standard.set(savedShortcut, forKey: ShortcutCommand.playPause.key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: ShortcutCommand.playPause.key)
+            }
+        }
+
+        UserDefaults.standard.set(ShortcutCommand.playPause.defaultShortcut.storage, forKey: ShortcutCommand.playPause.key)
+        PlaybackCenter.shared.claim(owner: owner) {}
+        controls.attach(player)
+        state.typing = false
+        state.overlayBlockingShortcuts = false
+
+        // 活跃播放器下空格被消费，且重复按键不重复触发。
+        #expect(HoldToSpeedMonitor.shared.handleSpacebarForTesting(isRepeat: false) == true)
+        #expect(HoldToSpeedMonitor.shared.handleSpacebarForTesting(isRepeat: true) == true)
+
+        // 打开命令面板/输入文字时不拦截空格。
+        state.typing = true
+        #expect(HoldToSpeedMonitor.shared.handleSpacebarForTesting(isRepeat: false) == false)
+
+        // 浮层关闭时兜底复位 typing 后恢复响应空格。
+        state.clearTypingIfNoTextResponder()
+        #expect(state.typing == false)
+        #expect(HoldToSpeedMonitor.shared.handleSpacebarForTesting(isRepeat: false) == true)
+    }
+
+    @Test("PassivePlayerView 禁用 AVKit 内部容器的 NSClickGestureRecognizer，防止吞掉暂停按钮与单击画面")
+    func passivePlayerViewDisablesInternalClickRecognizers() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 360),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false)
+        let playerView = PassivePlayerView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        playerView.controlsStyle = .none
+        window.contentView?.addSubview(playerView)
+        window.layoutIfNeeded()
+        playerView.disableInternalClickRecognizers()
+
+        let overlay = playerView.contentOverlayView
+        var enabledClickCount = 0
+        func inspect(_ view: NSView) {
+            if view === overlay { return }
+            for recognizer in view.gestureRecognizers where recognizer is NSClickGestureRecognizer {
+                if recognizer.isEnabled || recognizer.delaysPrimaryMouseButtonEvents {
+                    enabledClickCount += 1
+                }
+            }
+            for subview in view.subviews { inspect(subview) }
+        }
+        inspect(playerView)
+        #expect(enabledClickCount == 0)
     }
 }

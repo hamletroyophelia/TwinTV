@@ -325,7 +325,7 @@ private struct UserSearchGridView: View {
                 }
             }
         }
-        .onAppear { presenter.loadIfNeeded() }
+        .task(id: ObjectIdentifier(presenter)) { presenter.loadIfNeeded() }
     }
 
     private func userCard(_ user: SearchUser) -> some View {

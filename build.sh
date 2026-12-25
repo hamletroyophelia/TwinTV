@@ -33,14 +33,32 @@ if [ ! -f "$PLATFORM_PLUGIN" ]; then
     fi
     echo "加载 SwiftUIMacros：$SWIFTUI_MACROS"
 fi
-if [ -n "$SWIFTUI_MACROS" ]; then
-    swift build -c release --arch arm64 \
-        -Xswiftc -load-plugin-library -Xswiftc "$SWIFTUI_MACROS"
-    BIN=$(swift build -c release --arch arm64 --show-bin-path \
+# SwiftPM 默认把 LC_BUILD_VERSION 的 sdk 写成 Package.swift 的部署目标（15.0），
+# macOS 26+ 会据此启用 macOS 15 兼容模式，导致 SwiftUI `.glassEffect` 无法渲染原生液态玻璃。
+# 显式把活跃 SDK 版本传给链接器，同时保持最低系统版本 15.0。
+SDK_VER=$(xcrun --show-sdk-version 2>/dev/null || echo "")
+BUILD_FLAGS="-c release --arch arm64"
+if [ -n "$SDK_VER" ]; then
+    echo "链接 macOS SDK 版本：${SDK_VER}（minos 15.0）"
+fi
+if [ -n "$SWIFTUI_MACROS" ] && [ -n "$SDK_VER" ]; then
+    swift build $BUILD_FLAGS \
+        -Xswiftc -load-plugin-library -Xswiftc "$SWIFTUI_MACROS" \
+        -Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker "$SDK_VER"
+    BIN=$(swift build $BUILD_FLAGS --show-bin-path \
         -Xswiftc -load-plugin-library -Xswiftc "$SWIFTUI_MACROS")/TwinTV
+elif [ -n "$SWIFTUI_MACROS" ]; then
+    swift build $BUILD_FLAGS \
+        -Xswiftc -load-plugin-library -Xswiftc "$SWIFTUI_MACROS"
+    BIN=$(swift build $BUILD_FLAGS --show-bin-path \
+        -Xswiftc -load-plugin-library -Xswiftc "$SWIFTUI_MACROS")/TwinTV
+elif [ -n "$SDK_VER" ]; then
+    swift build $BUILD_FLAGS \
+        -Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker "$SDK_VER"
+    BIN=$(swift build $BUILD_FLAGS --show-bin-path)/TwinTV
 else
-    swift build -c release --arch arm64
-    BIN=$(swift build -c release --arch arm64 --show-bin-path)/TwinTV
+    swift build $BUILD_FLAGS
+    BIN=$(swift build $BUILD_FLAGS --show-bin-path)/TwinTV
 fi
 
 # 本机数据不在 .app 里，签名和替换包都不许碰它们：

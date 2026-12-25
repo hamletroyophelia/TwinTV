@@ -150,7 +150,7 @@ struct AdBlockAndSponsorBlockTests {
             {"url": "https://bsb.prts.cc/", "type": "primary", "name": "PRTS", "online": true, "ready": true},
             {"url": "https://offline.example.com", "type": "mirror", "name": "Offline", "online": false, "ready": true},
             {"url": "https://notready.example.com", "type": "mirror", "name": "NotReady", "online": true, "ready": false},
-            {"url": "https://bsb.tongle.dev/", "role": "mirror", "name": "Tongle", "online": true, "ready": true}
+            {"domain": "bsb.tongle.dev", "role": "mirror", "name": "Tongle", "online": true, "ready": true}
           ],
           "updatedAt": "2026-12-24T00:00:00Z"
         }

@@ -167,6 +167,9 @@ struct MainView: View {
             }
             .onChange(of: shortcutBlockingOverlayOpen) { _, blocking in
                 PlaybackMenuState.shared.overlayBlockingShortcuts = blocking
+                if !blocking {
+                    PlaybackMenuState.shared.clearTypingIfNoTextResponder()
+                }
             }
             .onChange(of: bilibiliOn) { ensureSectionEnabled() }
             .onChange(of: youtubeOn) { ensureSectionEnabled() }

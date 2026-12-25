@@ -397,7 +397,6 @@ struct PlayerTopBar: View {
     var maxTitleWidth: CGFloat = 420
     /// 内嵌播放器里随播放器宽度缩小（不放大）；全屏不缩放。
     var chromeScale: ChromeScale? = nil
-    @State private var hovering = false
 
     var body: some View { content.chromeScaled(chromeScale) }
 
@@ -423,7 +422,6 @@ struct PlayerNetworkBadge: View {
     let model: PlaybackControlsModel
     /// 内嵌播放器里随播放器宽度缩小（不放大）；全屏不缩放。
     var chromeScale: ChromeScale? = nil
-    @State private var hovering = false
 
     var body: some View { content.chromeScaled(chromeScale) }
 

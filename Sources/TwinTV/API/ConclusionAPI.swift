@@ -19,6 +19,14 @@ struct VideoConclusion: Sendable, Equatable {
 extension BiliAPI {
     static let conclusionURL = apiBase + "/x/web-interface/view/conclusion/get"
 
+    /// 仅对服务端按需生成超时（-504）、服务端 5xx 或瞬时网络错误重试；未登录（-101）或参数/权限错误立即返回。
+    static func shouldRetryConclusionError(_ error: Error) -> Bool {
+        if let bili = error as? BiliError {
+            return bili.code == -504 || bili.code == -500 || bili.code == -1 || bili.code >= 500
+        }
+        return error is URLError
+    }
+
     static func getConclusion(bvid: String, cid: UInt64, upMid: UInt64) async -> VideoConclusion? {
         struct Payload: Decodable, Sendable {
             struct Model: Decodable, Sendable {
@@ -35,7 +43,7 @@ extension BiliAPI {
             var model_result: Model?
         }
         guard !bvid.isEmpty, cid != 0 else { return nil }
-        // 总结在服务端按需生成：第一次常返回 -504（超时），稍等重试。
+        // 总结在服务端按需生成：第一次常返回 -504（超时），稍等重试；非瞬时错误直接放弃。
         var payload: Payload?
         for attempt in 0..<3 {
             do {
@@ -45,7 +53,8 @@ extension BiliAPI {
                 break
             } catch {
                 NSLog("[Conclusion] %@ attempt %d error: %@", bvid, attempt, String(describing: error))
-                if attempt < 2 { try? await Task.sleep(for: .seconds(3)) }
+                guard shouldRetryConclusionError(error), attempt < 2 else { break }
+                try? await Task.sleep(for: .seconds(3))
             }
         }
         guard let p = payload else { return nil }

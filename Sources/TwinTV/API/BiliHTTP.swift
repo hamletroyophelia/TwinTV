@@ -20,6 +20,21 @@ final class BiliHTTP: Sendable {
     private let session: URLSession
     let cookies = CookieStore()
     let wbi = WBIKeyStore()
+    private let buvid = BuvidStore()
+
+    static let browserUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    static func browserHeaders(
+        referer: String = "https://www.bilibili.com/",
+        origin: String = "https://www.bilibili.com"
+    ) -> [String: String] {
+        [
+            "User-Agent": browserUserAgent,
+            "Referer": referer,
+            "Origin": origin,
+        ]
+    }
 
     init() {
         // Cookie 手动拼进请求头，所以用 api 配置（不带系统 Cookie 罐、不缓存）。
@@ -38,9 +53,10 @@ final class BiliHTTP: Sendable {
     func getResult<T: Decodable & Sendable>(
         _ url: String,
         _ parameters: [(String, String)] = [],
-        as type: T.Type = T.self
+        as type: T.Type = T.self,
+        headers: [String: String]? = nil
     ) async throws -> T {
-        let data = try await get(url, parameters)
+        let data = try await get(url, parameters, headers: headers)
         return try Self.parseEnvelope(data, as: T.self)
     }
 
@@ -55,20 +71,37 @@ final class BiliHTTP: Sendable {
         return params + [("sign", digest.map { String(format: "%02x", $0) }.joined())]
     }
 
+    /// 先确保 WBI 口令，再加上 `wts` 与 `w_rid` 签名后 GET，返回原始响应体。
+    func getWithWbi(
+        _ url: String,
+        _ parameters: [(String, String)] = [],
+        headers: [String: String]? = nil
+    ) async throws -> Data {
+        let mixinKey = try await wbi.mixinKey(using: self)
+        let signed = WBI.sign(parameters, mixinKey: mixinKey)
+        return try await get(url, signed, headers: headers)
+    }
+
     /// 先确保 WBI 口令，再加上 `wts` 与 `w_rid` 签名后 GET，对应上游 `getResultWithWbiAsync`。
     func getResultWithWbi<T: Decodable & Sendable>(
         _ url: String,
         _ parameters: [(String, String)] = [],
-        as type: T.Type = T.self
+        as type: T.Type = T.self,
+        headers: [String: String]? = nil
     ) async throws -> T {
-        let mixinKey = try await wbi.mixinKey(using: self)
-        let signed = WBI.sign(parameters, mixinKey: mixinKey)
-        return try await getResult(url, signed, as: T.self)
+        let data = try await getWithWbi(url, parameters, headers: headers)
+        return try Self.parseEnvelope(data, as: T.self)
+    }
+
+    /// 确保 Cookie 中已有服务端签发的 `buvid3`/`buvid4`（空间动态等接口会校验风控指纹）。
+    /// 失败不抛错，允许后续请求继续使用既有 Cookie。
+    func ensureBuvid() async {
+        await buvid.ensure(using: self)
     }
 
     /// 发送 GET 请求，返回原始响应体；非 200 状态码按上游文案报错。
-    func get(_ url: String, _ parameters: [(String, String)] = []) async throws -> Data {
-        try await getRaw(url, parameters).0
+    func get(_ url: String, _ parameters: [(String, String)] = [], headers: [String: String]? = nil) async throws -> Data {
+        try await getRaw(url, parameters, headers: headers).0
     }
 
     /// 表单 POST，对应上游 `postResultAsync`：只检查外层 code，不关心 data。
@@ -119,7 +152,10 @@ final class BiliHTTP: Sendable {
     /// 与 `get` 相同，另外返回响应头（登录轮询要从 Set-Cookie 里取 Cookie）。
     /// `cookieOverride` 不为空时只发送这些 Cookie（对应上游轮询登录时临时替换 HTTP::COOKIES）。
     func getRaw(
-        _ url: String, _ parameters: [(String, String)] = [], cookieOverride: [String: String]? = nil
+        _ url: String,
+        _ parameters: [(String, String)] = [],
+        cookieOverride: [String: String]? = nil,
+        headers: [String: String]? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         guard var components = URLComponents(string: url) else {
             throw BiliError(message: "Invalid url: \(url)", code: -1)
@@ -132,6 +168,11 @@ final class BiliHTTP: Sendable {
             throw BiliError(message: "Invalid url: \(url)", code: -1)
         }
         var request = URLRequest(url: requestURL)
+        if let headers {
+            for (field, value) in headers {
+                request.setValue(value, forHTTPHeaderField: field)
+            }
+        }
         let cookieHeader = if let cookieOverride {
             cookieOverride.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
         } else {
@@ -152,6 +193,22 @@ final class BiliHTTP: Sendable {
                 message: "Network error. [Status code: \(http.statusCode) ]", code: http.statusCode)
         }
         return (data, http)
+    }
+
+    /// 校验 `{code, message}` 外层（供自行解析 `data` 的接口使用，避免静默吞掉 `-352`/`-101`/`-412` 等错误）。
+    static func validateEnvelope(_ data: Data) throws {
+        struct Head: Decodable {
+            let code: Int
+            let message: String?
+            let msg: String?
+        }
+        guard let head = try? JSONDecoder().decode(Head.self, from: data) else {
+            throw BiliError(message: "Api error.", code: 200)
+        }
+        guard head.code == 0 else {
+            let text = [head.message, head.msg].compactMap { $0 }.first { !$0.isEmpty } ?? "\(head.code)"
+            throw BiliError(message: text, code: head.code)
+        }
     }
 
     /// 解析 `{code, message, data|result}` 外层，对应上游 `HTTP::parseJson`。
@@ -233,5 +290,38 @@ actor CookieStore {
     static func randomHex(_ length: Int) -> String {
         let digits = Array("0123456789ABCDEF")
         return String((0..<length).map { _ in digits[Int.random(in: 0..<16)] })
+    }
+}
+
+/// 懒加载 `/x/frontend/finger/spi` 签发的 `buvid3` / `buvid4`，供空间动态等风控较严的 Web 接口使用。
+private actor BuvidStore {
+    private var fetched = false
+    private var inFlight: Task<Void, Never>?
+
+    func ensure(using http: BiliHTTP) async {
+        if fetched, await http.cookies.value("buvid4") != nil { return }
+        if let inFlight {
+            await inFlight.value
+            return
+        }
+        let task = Task {
+            struct SPI: Decodable {
+                let b_3: String?
+                let b_4: String?
+            }
+            if let spi: SPI = try? await http.getResult(
+                BiliAPI.apiBase + "/x/frontend/finger/spi",
+                headers: BiliHTTP.browserHeaders()
+            ) {
+                var update: [String: String] = [:]
+                if let b3 = spi.b_3, !b3.isEmpty { update["buvid3"] = b3 }
+                if let b4 = spi.b_4, !b4.isEmpty { update["buvid4"] = b4 }
+                if !update.isEmpty { await http.cookies.set(update) }
+            }
+        }
+        inFlight = task
+        await task.value
+        inFlight = nil
+        fetched = true
     }
 }

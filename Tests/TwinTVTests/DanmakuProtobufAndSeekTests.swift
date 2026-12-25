@@ -81,6 +81,56 @@ struct DanmakuProtobufAndSeekTests {
         #expect(items[2].text == "特效字幕")
     }
 
+    @Test("DanmakuProtobufParser 在 field 1 缺失时回退 field 12 (idStr)")
+    func parseProtobufIdStrFallback() {
+        var elem: [UInt8] = []
+        appendVarint((2 << 3) | 0, to: &elem); appendVarint(5_000, to: &elem)
+        appendVarint((3 << 3) | 0, to: &elem); appendVarint(1, to: &elem)
+        let text = Array("回退编号".utf8)
+        appendVarint((7 << 3) | 2, to: &elem); appendVarint(UInt64(text.count), to: &elem); elem += text
+        let idStr = Array("98765432109876".utf8)
+        appendVarint((12 << 3) | 2, to: &elem); appendVarint(UInt64(idStr.count), to: &elem); elem += idStr
+
+        var reply: [UInt8] = []
+        appendVarint((1 << 3) | 2, to: &reply); appendVarint(UInt64(elem.count), to: &reply); reply += elem
+
+        let items = DanmakuProtobufParser.parse(Data(reply))
+        #expect(items.count == 1)
+        #expect(items[0].dmid == "98765432109876")
+    }
+
+    @Test("BiliAPI.bv2av 与 PBP 新版 modules.params.data 解析正确")
+    func bv2avAndPbpLoaderParsing() throws {
+        #expect(BiliAPI.bv2av("BV1GJ411x7h7") == 80_433_022)
+        #expect(BiliAPI.bv2av("BV1ZfSszkEgj") == 117_839_121_875_959)
+        #expect(BiliAPI.bv2av("av12345") == nil)
+
+        let loaderJSON = """
+        {
+          "modules": [
+            {
+              "name": "pbp",
+              "version": "3.6.2",
+              "params": {
+                "data": {
+                  "step_sec": 9,
+                  "events": { "default": [0, 50, 100, 25] }
+                }
+              }
+            }
+          ]
+        }
+        """
+        let parsed = try #require(BiliAPI.parseDanmakuDensity(Data(loaderJSON.utf8)))
+        #expect(parsed.step == 9)
+        #expect(parsed.values == [0, 0.5, 1.0, 0.25])
+
+        let legacyJSON = #"{"step_sec": 5, "events": {"default": [10, 20, 40]}}"#
+        let legacy = try #require(BiliAPI.parseDanmakuDensity(Data(legacyJSON.utf8)))
+        #expect(legacy.step == 5)
+        #expect(legacy.values == [0.25, 0.5, 1.0])
+    }
+
     @Test("BiliAPI.deduplicateAndSort 合并多分段时按 dmid 去重并排序")
     func deduplicateSegments() throws {
         let a = try #require(DanmakuItem(protoText: "第一条", progressMs: 10_000, mode: 1, fontSize: 25, color: 0xFFFFFF, level: 5, dmid: "42"))

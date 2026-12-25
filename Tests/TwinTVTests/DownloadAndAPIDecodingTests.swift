@@ -156,4 +156,46 @@ struct DownloadAndAPIDecodingTests {
         #expect(decoded.flag == true)
         #expect(decoded.items == [.init(name: "ok1"), .init(name: "ok2")])
     }
+
+    @Test("WBI 评论接口、pagination_reply 游标、畸形评论图片容错与 AI 总结重试策略")
+    func wbiCommentsAndConclusionRetryPolicy() throws {
+        #expect(BiliAPI.comment.hasSuffix("/x/v2/reply/wbi/main"))
+        #expect(BiliAPI.commentPaginationJSON(offset: "") == #"{"offset":""}"#)
+
+        let pageJSON = """
+        {
+          "cursor": {
+            "all_count": 42,
+            "next": 2,
+            "is_end": false,
+            "pagination_reply": {"next_offset": "cursor_token_abc"}
+          },
+          "upper": {"mid": 100},
+          "replies": [
+            {
+              "rpid": 999,
+              "ctime": 1700000000,
+              "member": {"mid": "100", "uname": "UP主", "avatar": ""},
+              "content": {"message": "测试", "pictures": [{"img_src": "//i0.hdslb.com/ok.jpg"}, "bad_entry", 123]},
+              "replies": [],
+              "rcount": 0,
+              "like": 5,
+              "action": 0
+            }
+          ]
+        }
+        """
+        let page = try JSONDecoder().decode(CommentPage.self, from: Data(pageJSON.utf8))
+        #expect(page.nextOffset == "cursor_token_abc")
+        #expect(page.replies.count == 1)
+        #expect(page.replies[0].member.isUploader)
+        #expect(page.replies[0].pictures == ["//i0.hdslb.com/ok.jpg"])
+
+        #expect(BiliAPI.shouldRetryConclusionError(BiliError(message: "timeout", code: -504)))
+        #expect(BiliAPI.shouldRetryConclusionError(BiliError(message: "net", code: -1)))
+        #expect(BiliAPI.shouldRetryConclusionError(URLError(.timedOut)))
+        #expect(!BiliAPI.shouldRetryConclusionError(BiliError(message: "no login", code: -101)))
+        #expect(!BiliAPI.shouldRetryConclusionError(BiliError(message: "forbidden", code: -403)))
+        #expect(!BiliAPI.shouldRetryConclusionError(BiliError(message: "not found", code: -404)))
+    }
 }

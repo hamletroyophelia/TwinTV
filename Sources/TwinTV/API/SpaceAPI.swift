@@ -18,14 +18,16 @@ struct SpaceProfile: Decodable, Sendable, Hashable {
     var archiveCount = 0
     var likeCount = 0
     var following = false
+    var banner = ""
 
     init() {}
 
-    enum Outer: String, CodingKey { case card, following, archive_count, follower, like_num }
+    enum Outer: String, CodingKey { case card, following, archive_count, follower, like_num, space }
     enum Card: String, CodingKey { case mid, name, face, sign, fans, attention, level_info, Official, vip }
     enum Level: String, CodingKey { case current_level }
     enum Official: String, CodingKey { case title }
     enum Vip: String, CodingKey { case vipStatus, status }
+    enum SpacePhoto: String, CodingKey { case l_img, s_img }
 
     init(from decoder: Decoder) throws {
         let o = try decoder.container(keyedBy: Outer.self)
@@ -33,6 +35,18 @@ struct SpaceProfile: Decodable, Sendable, Hashable {
         archiveCount = o.int(.archive_count)
         likeCount = o.int(.like_num)
         fans = o.int(.follower)
+        if let sp = try? o.nestedContainer(keyedBy: SpacePhoto.self, forKey: .space) {
+            let large = sp.string(.l_img).trimmingCharacters(in: .whitespacesAndNewlines)
+            let small = sp.string(.s_img).trimmingCharacters(in: .whitespacesAndNewlines)
+            let raw = large.isEmpty ? small : large
+            if raw.hasPrefix("//") {
+                banner = "https:" + raw
+            } else if raw.hasPrefix("http://") {
+                banner = "https://" + raw.dropFirst("http://".count)
+            } else {
+                banner = raw
+            }
+        }
         if let c = try? o.nestedContainer(keyedBy: Card.self, forKey: .card) {
             mid = c.uint64(.mid)
             name = c.string(.name)
@@ -87,9 +101,188 @@ struct SpaceArchivePage: Decodable, Sendable {
     }
 }
 
+/// UP 主的播单（统一封装 B 站「合集」seasons 与「视频列表」series）。
+struct SpacePlaylist: Identifiable, Sendable, Hashable {
+    enum Kind: String, Sendable, Hashable {
+        case season, series
+        var badgeTitle: String { self == .season ? "合集" : "视频列表" }
+    }
+
+    let kind: Kind
+    let playlistID: UInt64
+    let mid: UInt64
+    var title: String
+    var cover: String
+    var total: Int
+    var description: String
+    var mtime: Int
+
+    var id: String { "\(kind.rawValue)-\(playlistID)" }
+}
+
+/// `/x/polymer/web-space/seasons_series_list` 的一页结果。
+struct SpacePlaylistPage: Decodable, Sendable {
+    var items: [SpacePlaylist] = []
+    var total = 0
+    var pageNum = 1
+    var pageSize = 20
+    var hasNext: Bool { !items.isEmpty && pageNum * pageSize < total }
+
+    enum Outer: String, CodingKey { case items_lists }
+    enum Lists: String, CodingKey { case page, seasons_list, series_list }
+    enum Page: String, CodingKey { case page_num, page_size, total }
+
+    private struct RawEntry: Decodable {
+        var meta: RawMeta?
+        var archives: [RawPreviewArchive]?
+    }
+    private struct RawPreviewArchive: Decodable {
+        var pic = ""
+        enum CodingKeys: String, CodingKey { case pic }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            pic = c.string(.pic)
+        }
+    }
+    private struct RawMeta: Decodable {
+        var season_id: UInt64 = 0
+        var series_id: UInt64 = 0
+        var mid: UInt64 = 0
+        var name = ""
+        var title = ""
+        var cover = ""
+        var description = ""
+        var total = 0
+        var ptime = 0
+        var mtime = 0
+
+        enum CodingKeys: String, CodingKey {
+            case season_id, series_id, mid, name, title, cover, description, total, ptime, mtime
+        }
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            season_id = c.uint64(.season_id)
+            series_id = c.uint64(.series_id)
+            mid = c.uint64(.mid)
+            name = c.string(.name)
+            title = c.string(.title)
+            cover = c.string(.cover)
+            description = c.string(.description)
+            total = c.int(.total)
+            ptime = c.int(.ptime)
+            mtime = c.int(.mtime)
+        }
+    }
+
+    init(from decoder: Decoder) throws {
+        let o = try decoder.container(keyedBy: Outer.self)
+        guard let lists = try? o.nestedContainer(keyedBy: Lists.self, forKey: .items_lists) else { return }
+        if let p = try? lists.nestedContainer(keyedBy: Page.self, forKey: .page) {
+            pageNum = max(1, p.int(.page_num))
+            pageSize = max(1, p.int(.page_size))
+            total = p.int(.total)
+        }
+        let seasons: [RawEntry] = lists.list(.seasons_list)
+        let series: [RawEntry] = lists.list(.series_list)
+        var parsed: [SpacePlaylist] = []
+        for entry in seasons {
+            guard let m = entry.meta, m.season_id != 0 else { continue }
+            let cleanTitle: String = {
+                if !m.title.isEmpty { return m.title }
+                if m.name.hasPrefix("合集·") { return String(m.name.dropFirst("合集·".count)) }
+                return m.name
+            }()
+            let cover = m.cover.isEmpty ? (entry.archives?.first?.pic ?? "") : m.cover
+            parsed.append(SpacePlaylist(
+                kind: .season,
+                playlistID: m.season_id,
+                mid: m.mid,
+                title: cleanTitle,
+                cover: cover,
+                total: m.total,
+                description: m.description,
+                mtime: m.ptime > 0 ? m.ptime : m.mtime
+            ))
+        }
+        for entry in series {
+            guard let m = entry.meta, m.series_id != 0 else { continue }
+            let cover = m.cover.isEmpty ? (entry.archives?.first?.pic ?? "") : m.cover
+            parsed.append(SpacePlaylist(
+                kind: .series,
+                playlistID: m.series_id,
+                mid: m.mid,
+                title: m.title.isEmpty ? m.name : m.title,
+                cover: cover,
+                total: m.total,
+                description: m.description,
+                mtime: m.mtime > 0 ? m.mtime : m.ptime
+            ))
+        }
+        items = parsed
+    }
+}
+
+/// 播单内的一条投稿（兼容 `seasons_archives_list` 与 `series/archives`）。
+struct SpacePlaylistArchive: Decodable, Sendable, Hashable {
+    var aid: UInt64 = 0
+    var bvid = ""
+    var title = ""
+    var pic = ""
+    var duration = 0
+    var pubdate = 0
+    var ctime = 0
+    var view = 0
+    var danmaku = 0
+
+    enum CodingKeys: String, CodingKey { case aid, bvid, title, pic, duration, pubdate, ctime, stat }
+    enum StatKeys: String, CodingKey { case view, danmaku }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        aid = c.uint64(.aid)
+        bvid = c.string(.bvid)
+        title = c.string(.title)
+        pic = c.string(.pic)
+        duration = c.int(.duration)
+        pubdate = c.int(.pubdate)
+        ctime = c.int(.ctime)
+        if let s = try? c.nestedContainer(keyedBy: StatKeys.self, forKey: .stat) {
+            view = s.int(.view)
+            danmaku = s.int(.danmaku)
+        }
+    }
+}
+
+/// 播单内视频列表分页结果（兼容 `seasons_archives_list` 的 `page_num`/`page_size` 与 `series/archives` 的 `num`/`size`）。
+struct SpacePlaylistArchivePage: Decodable, Sendable {
+    var items: [SpacePlaylistArchive] = []
+    var total = 0
+    var pageNum = 1
+    var pageSize = 30
+    var hasNext: Bool { !items.isEmpty && pageNum * pageSize < total }
+
+    enum CodingKeys: String, CodingKey { case archives, page }
+    enum PageKeys: String, CodingKey { case page_num, page_size, num, size, total }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        items = c.list(.archives)
+        if let p = try? c.nestedContainer(keyedBy: PageKeys.self, forKey: .page) {
+            let num = p.int(.page_num)
+            pageNum = max(1, num > 0 ? num : p.int(.num))
+            let size = p.int(.page_size)
+            pageSize = max(1, size > 0 ? size : p.int(.size))
+            total = p.int(.total)
+        }
+    }
+}
+
 extension BiliAPI {
     static let userCard = apiBase + "/x/web-interface/card"
     static let spaceArchiveCursor = "https://app.bilibili.com/x/v2/space/archive/cursor"
+    static let spaceSeasonsSeriesList = apiBase + "/x/polymer/web-space/seasons_series_list"
+    static let spaceSeasonArchives = apiBase + "/x/polymer/web-space/seasons_archives_list"
+    static let spaceSeriesArchives = apiBase + "/x/series/archives"
 
     /// 投稿排序。
     enum SpaceOrder: String, CaseIterable, Sendable, Hashable {
@@ -98,7 +291,7 @@ extension BiliAPI {
     }
 
     static func getSpaceProfile(mid: UInt64) async throws -> SpaceProfile {
-        try await BiliHTTP.shared.getResult(userCard, [("mid", String(mid)), ("photo", "false")])
+        try await BiliHTTP.shared.getResult(userCard, [("mid", String(mid)), ("photo", "true")])
     }
 
     /// 按排序取投稿；`aid` 为上一页最后一条的 aid（第一页为空）。
@@ -121,6 +314,45 @@ extension BiliAPI {
             userDynamicVideo, [("mid", String(mid)), ("ps", String(ps)), ("pn", String(pn)), ("keyword", keyword)])
         return w.archives
     }
+
+    /// UP 主的合集与视频列表（播单）。
+    static func getSpacePlaylists(mid: UInt64, page: Int = 1, pageSize: Int = 20) async throws -> SpacePlaylistPage {
+        try await BiliHTTP.shared.getResult(
+            spaceSeasonsSeriesList,
+            [("mid", String(mid)), ("page_num", String(page)), ("page_size", String(pageSize))]
+        )
+    }
+
+    /// 读取单个合集或视频列表内的投稿分页。
+    static func getSpacePlaylistArchives(playlist: SpacePlaylist, page: Int = 1, pageSize: Int = 30) async throws
+        -> SpacePlaylistArchivePage
+    {
+        switch playlist.kind {
+        case .season:
+            return try await BiliHTTP.shared.getResult(
+                spaceSeasonArchives,
+                [
+                    ("mid", String(playlist.mid)),
+                    ("season_id", String(playlist.playlistID)),
+                    ("sort_reverse", "false"),
+                    ("page_num", String(page)),
+                    ("page_size", String(pageSize)),
+                ]
+            )
+        case .series:
+            return try await BiliHTTP.shared.getResult(
+                spaceSeriesArchives,
+                [
+                    ("mid", String(playlist.mid)),
+                    ("series_id", String(playlist.playlistID)),
+                    ("only_normal", "true"),
+                    ("sort", "desc"),
+                    ("pn", String(page)),
+                    ("ps", String(pageSize)),
+                ]
+            )
+        }
+    }
 }
 
 private actor AidCursor {
@@ -134,6 +366,16 @@ extension VideoCardItem {
             id: "space-\(index)-\(a.bvid)", cover: BiliImage.url(a.cover, BiliImage.horizontalExt), title: a.title,
             author: a.ctime > 0 ? TwinFormat.sec2date(a.ctime) : a.author,
             viewCount: TwinFormat.num2w(a.play), danmakuCount: TwinFormat.num2w(a.danmaku),
+            rightBottomBadge: TwinFormat.sec2Time(a.duration), reason: "", promotionMark: nil,
+            target: .video(bvid: a.bvid))
+    }
+
+    init(playlistArchive a: SpacePlaylistArchive, index: Int) {
+        let ts = a.pubdate > 0 ? a.pubdate : a.ctime
+        self.init(
+            id: "playlist-\(index)-\(a.bvid)", cover: BiliImage.url(a.pic, BiliImage.horizontalExt), title: a.title,
+            author: ts > 0 ? TwinFormat.sec2date(ts) : "",
+            viewCount: TwinFormat.num2w(a.view), danmakuCount: TwinFormat.num2w(a.danmaku),
             rightBottomBadge: TwinFormat.sec2Time(a.duration), reason: "", promotionMark: nil,
             target: .video(bvid: a.bvid))
     }
@@ -158,6 +400,19 @@ extension FeedPresenter {
             await cursor.set(result.items.last?.aid ?? "")
             return FeedPage(
                 items: videos.enumerated().map { VideoCardItem(space: $0.element, index: page * 1000 + $0.offset) },
+                noMore: !result.hasNext || result.items.isEmpty)
+        }
+    }
+
+    /// UP 主单个播单（合集 / 视频列表）内的投稿分页。
+    static func spacePlaylist(_ playlist: SpacePlaylist) -> FeedPresenter {
+        FeedPresenter(unfiltered: true) { page, _ in
+            let result = try await BiliAPI.getSpacePlaylistArchives(playlist: playlist, page: page)
+            let videos = result.items.filter { !$0.bvid.isEmpty }
+            return FeedPage(
+                items: videos.enumerated().map {
+                    VideoCardItem(playlistArchive: $0.element, index: page * 1000 + $0.offset)
+                },
                 noMore: !result.hasNext || result.items.isEmpty)
         }
     }

@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// 打开 YouTube 频道主页的路由参数与环境动作（对应 B 站的 `OpenUpSpaceAction`）。
@@ -20,7 +21,7 @@ extension EnvironmentValues {
 }
 
 /// YouTube 独立频道主页（与 B 站 `UpSpaceView` 对齐）：
-/// 顶部展示频道头像、名称、订阅数、简介与原生应用内订阅按钮，下方展示完整分页投稿网格。
+/// 顶部展示频道横幅、头像、名称、Handle、订阅数与视频数、可展开简介与原生应用内订阅按钮，下方展示视频网格与社区帖子。
 struct YouTubeChannelView: View {
     enum Tab: CaseIterable, Hashable {
         case videos, posts
@@ -41,7 +42,7 @@ struct YouTubeChannelView: View {
 
     private var displayName: String {
         let n = info?.name ?? ""
-        return n.isEmpty ? route.name : n
+        return n.isEmpty ? (route.name.isEmpty ? "YouTube 频道" : route.name) : n
     }
 
     private var displayAvatar: String {
@@ -54,18 +55,64 @@ struct YouTubeChannelView: View {
         return s.isEmpty ? route.subscribers : s
     }
 
+    private var profileURL: URL? {
+        URL(string: "https://www.youtube.com/channel/\(route.id)")
+    }
+
+    private var stats: [CreatorProfileStat] {
+        var result: [CreatorProfileStat] = []
+        if !displaySubscribers.isEmpty {
+            result.append(CreatorProfileStat(id: "subscribers", value: displaySubscribers))
+        }
+        if let videoCount = info?.videoCount, !videoCount.isEmpty {
+            result.append(CreatorProfileStat(id: "videos", value: videoCount))
+        }
+        return result
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            header
-            HStack {
-                TwinTabBar(tabs: Tab.allCases, selection: $tab, title: \.title, compact: true, accent: TwinTheme.youtube)
+            CreatorProfileHeader(
+                accent: TwinTheme.youtube,
+                platformLabel: "YouTube",
+                bannerURL: (info?.banner).flatMap { $0.isEmpty ? nil : URL(string: $0) },
+                avatarURL: displayAvatar.isEmpty ? nil : URL(string: displayAvatar),
+                name: displayName,
+                handle: info?.handle ?? "",
+                bio: info?.description ?? "",
+                stats: stats,
+                isFollowing: subscribed,
+                followTitle: subscribed ? "已订阅" : "订阅",
+                followDisabled: toggling,
+                profileURL: profileURL,
+                onClose: onClose,
+                onToggleFollow: toggleSubscribe,
+                onCopyLink: copyChannelLink
+            )
+
+            HStack(spacing: TwinSpacing.m) {
+                TwinTabBar(
+                    tabs: Tab.allCases,
+                    selection: $tab,
+                    title: \.title,
+                    compact: true,
+                    accent: TwinTheme.youtube
+                )
                 Spacer()
             }
             .padding(.horizontal, TwinSpacing.page)
-            .padding(.bottom, TwinSpacing.s)
+            .padding(.bottom, TwinSpacing.sPlus)
+
+            Rectangle()
+                .fill(TwinTheme.hairline)
+                .frame(height: 0.5)
+                .padding(.horizontal, TwinSpacing.page)
+                .padding(.bottom, TwinSpacing.xs)
+
             if tab == .videos {
                 if let feed {
-                    VideoGridView(presenter: feed, onSelect: onSelect).id(ObjectIdentifier(feed))
+                    VideoGridView(presenter: feed, onSelect: onSelect)
+                        .id(ObjectIdentifier(feed))
                 } else {
                     Spacer()
                 }
@@ -73,6 +120,7 @@ struct YouTubeChannelView: View {
                 CommunityPostFeedView(
                     presenter: postFeed,
                     onSelectVideo: onSelect,
+                    topPadding: TwinSpacing.s,
                     emptyMessage: "该频道暂无社区图文帖子"
                 )
                 .id(ObjectIdentifier(postFeed))
@@ -98,53 +146,11 @@ struct YouTubeChannelView: View {
         }
     }
 
-    private var header: some View {
-        HStack(alignment: .center, spacing: TwinSpacing.l) {
-            TwinBackButton(action: onClose)
-            RemoteImage(url: URL(string: displayAvatar), width: 128)
-                .background(TwinTheme.placeholder)
-                .frame(width: 72, height: 72)
-                .clipShape(Circle())
-                .overlay(Circle().strokeBorder(TwinTheme.hairline, lineWidth: 1))
-            VStack(alignment: .leading, spacing: 6) {
-                Text(displayName.isEmpty ? "YouTube 频道" : displayName)
-                    .font(TwinFont.pageTitle)
-                    .lineLimit(1)
-                if !displaySubscribers.isEmpty {
-                    Text(displaySubscribers)
-                        .font(TwinFont.meta)
-                        .foregroundStyle(TwinTheme.fontGrey)
-                }
-                if let desc = info?.description, !desc.isEmpty {
-                    Text(desc)
-                        .font(TwinFont.meta)
-                        .foregroundStyle(TwinTheme.fontGrey)
-                        .lineLimit(2)
-                }
-            }
-            Spacer(minLength: 16)
-            Button {
-                toggleSubscribe()
-            } label: {
-                Text(subscribed ? "已订阅" : "+ 订阅")
-                    .font(.system(size: TwinFont.Size.body, weight: .semibold))
-                    .foregroundStyle(subscribed ? TwinTheme.fontGrey : TwinTheme.youtubeText)
-                    .padding(.horizontal, 18)
-                    .frame(height: 32)
-                    .twinCapsule(subscribed ? .neutral : .tinted(TwinTheme.youtube))
-                    .overlay {
-                        if !subscribed {
-                            Capsule().strokeBorder(TwinTheme.youtube.opacity(0.35), lineWidth: 0.75)
-                        }
-                    }
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.twinPress)
-            .disabled(toggling)
-        }
-        .padding(.horizontal, TwinSpacing.page)
-        .padding(.top, TwinSpacing.titleBar)
-        .padding(.bottom, TwinSpacing.mPlus)
+    private func copyChannelLink() {
+        guard let url = profileURL?.absoluteString else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url, forType: .string)
+        toasts.show("已复制频道链接", kind: .success)
     }
 
     private func toggleSubscribe() {
@@ -156,7 +162,7 @@ struct YouTubeChannelView: View {
             defer { toggling = false }
             do {
                 try await YouTubeAPI.setSubscribed(channelID: route.id, subscribe: next)
-                toasts.show(next ? "已订阅频道" : "已取消订阅")
+                toasts.show(next ? "已订阅频道" : "已取消订阅", kind: .success)
             } catch {
                 subscribed = !next
                 if !error.isCancellation {
