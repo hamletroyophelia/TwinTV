@@ -11,7 +11,7 @@
 
 **Apple 芯片 · macOS 15 及以上 · 手动更新**。TwinTV 是基于 [wiliwili](https://github.com/xfangfang/wiliwili) 移植和重写的独立开源客户端，与哔哩哔哩、YouTube 及 Google 没有官方隶属关系。
 
-> [下载 TwinTV 1.0.0 的 DMG](https://github.com/hamletroyophelia/TwinTV/releases/download/v1.0.0/TwinTV-1.0.0-arm64.dmg) · [SHA-256 校验文件](https://github.com/hamletroyophelia/TwinTV/releases/download/v1.0.0/SHA256SUMS.txt) · [发行说明](https://github.com/hamletroyophelia/TwinTV/releases/tag/v1.0.0)
+> [下载 TwinTV 1.0.1 的 DMG](https://github.com/hamletroyophelia/TwinTV/releases/download/v1.0.1/TwinTV-1.0.1-arm64.dmg) · [SHA-256 校验文件](https://github.com/hamletroyophelia/TwinTV/releases/download/v1.0.1/SHA256SUMS.txt) · [发行说明](https://github.com/hamletroyophelia/TwinTV/releases/tag/v1.0.1)
 >
 > 安装包使用临时签名（ad hoc），没有 Apple Developer ID 身份认证，**未经 Apple 公证**。首次打开可能受系统限制。
 
@@ -100,7 +100,7 @@ Google 数据授权与播放器登录相互独立。应用不会读取浏览器�
 ```sh
 git clone https://github.com/hamletroyophelia/TwinTV.git
 cd TwinTV
-git checkout v1.0.0
+git checkout v1.0.1
 ./build.sh test
 ./build.sh run
 ```

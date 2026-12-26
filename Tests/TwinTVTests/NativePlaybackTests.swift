@@ -6,6 +6,49 @@ import Testing
 @testable import TwinTV
 
 @Suite struct NativePlaybackTests {
+    @Test @MainActor func 画中画返回按钮仅在占位期间接收点击() throws {
+        _ = NSApplication.shared
+        let host = PictureInPictureHostView(frame: NSRect(x: 0, y: 0, width: 360, height: 202))
+        var returns = 0
+        host.onReturn = { returns += 1 }
+        #expect(host.hitTest(.zero) == nil)
+        host.showPlaceholder(true)
+        host.layoutSubtreeIfNeeded()
+        let button = host.returnButton
+        let point = host.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), from: button)
+        #expect(host.showingPlaceholder)
+        #expect(host.hitTest(point) === button)
+        #expect(host.hitTest(NSPoint(x: 3, y: 3)) == nil)
+        button.performClick(nil)
+        #expect(returns == 1)
+        host.showPlaceholder(false)
+        #expect(!host.showingPlaceholder && host.hitTest(point) == nil)
+        button.performClick(nil)
+        #expect(returns == 1)
+    }
+
+    @Test @MainActor func 非主窗口仅允许收回已有画中画() {
+        _ = NSApplication.shared
+        let host = PictureInPictureHostView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        let coordinator = PlayerView.Coordinator()
+        coordinator.pictureInPictureHost = host
+        coordinator.observeCommands()
+        defer {
+            coordinator.stopObservingCommands()
+            coordinator.tearDownPictureInPicture()
+        }
+        let center = NotificationCenter.default
+        center.post(name: .twinTogglePictureInPicture, object: nil)
+        #expect(coordinator.controls.notice == nil)
+        #expect(!host.showingPlaceholder)
+        host.showPlaceholder(true)
+        coordinator.controls.setPictureInPicture(active: true, available: true)
+        center.post(name: .twinTogglePictureInPicture, object: nil)
+        #expect(!host.showingPlaceholder)
+        #expect(!coordinator.controls.pictureInPictureActive)
+        #expect(coordinator.pictureInPictureController == nil)
+    }
+
     @Test @MainActor func 点播有直播偏移时仍能调速且暂停长按不会起播() {
         let defaults = UserDefaults.standard
         let old = defaults.object(forKey: PlayerPreferences.savedRateKey)

@@ -363,7 +363,10 @@ struct PlayerView: NSViewRepresentable {
                 if self?.respondsToCommands == true { self?.controls.toggleQuickGIF() }
             }
             on(.twinTogglePictureInPicture) { [weak self] _ in
-                if self?.respondsToCommands == true { self?.togglePictureInPicture() }
+                // Only the active PiP owner can return from a non-key window.
+                // Starting a new session still requires a focused player.
+                guard let self, self.controls.pictureInPictureActive || self.respondsToCommands else { return }
+                self.togglePictureInPicture()
             }
             on(.twinSeekBy) { [weak self] delta in
                 if self?.respondsToCommands == true, let delta { self?.controls.skip(delta) }
@@ -389,8 +392,12 @@ struct PlayerView: NSViewRepresentable {
         /// 画中画：按需创建专用的 AVPlayerLayer 与控制器（平时不创建，避免同一画面合成两次）。
         /// 进入画中画时主窗口保持原样，用户可以继续浏览；画中画关闭后释放这一层。
         func togglePictureInPicture() {
-            if let controller = pictureInPictureController, controller.isPictureInPictureActive {
-                controller.stopPictureInPicture()
+            if controls.pictureInPictureActive || pictureInPictureController?.isPictureInPictureActive == true {
+                returnFromPictureInPicture()
+                return
+            }
+            if pendingPictureInPictureStart {
+                tearDownPictureInPicture()
                 return
             }
             if fullScreenPresenter != nil { leaveFullScreen() }
@@ -399,6 +406,15 @@ struct PlayerView: NSViewRepresentable {
                 return
             }
             startPictureInPictureWhenReady()
+        }
+
+        func returnFromPictureInPicture() {
+            if let controller = pictureInPictureController, controller.isPictureInPictureActive {
+                controller.stopPictureInPicture()
+            } else if controls.pictureInPictureActive {
+                // A stale placeholder must never start a second PiP session.
+                didStopPictureInPicture()
+            }
         }
 
         private func preparePictureInPicture() -> Bool {
@@ -422,6 +438,8 @@ struct PlayerView: NSViewRepresentable {
         }
 
         func tearDownPictureInPicture() {
+            pendingPictureInPictureStart = false
+            pictureInPictureController?.delegate = nil
             if pictureInPictureController?.isPictureInPictureActive == true {
                 pictureInPictureController?.stopPictureInPicture()
             }
@@ -432,6 +450,8 @@ struct PlayerView: NSViewRepresentable {
             pictureInPictureLayer?.removeFromSuperlayer()
             pictureInPictureLayer = nil
             pictureInPictureHost?.playerLayer = nil
+            if controls.pictureInPictureActive { controls.setPictureInPicture(active: false, available: true) }
+            unhideAfterPictureInPicture()
         }
 
         private func startPictureInPictureWhenReady() {
@@ -443,19 +463,20 @@ struct PlayerView: NSViewRepresentable {
             }
             pendingPictureInPictureStart = true
             controls.showNotice("正在准备画中画")
-            Task { @MainActor [weak self] in
+            Task { @MainActor [weak self, weak controller] in
                 for _ in 0..<24 {
-                    guard let self, self.pendingPictureInPictureStart else { return }
-                    if let controller = self.pictureInPictureController,
-                        controller.isPictureInPicturePossible
-                    {
+                    guard let self, let controller, controller === self.pictureInPictureController,
+                          self.pendingPictureInPictureStart else { return }
+                    if controller.isPictureInPicturePossible {
+                        self.pendingPictureInPictureStart = false
                         controller.startPictureInPicture()
                         return
                     }
                     try? await Task.sleep(for: .milliseconds(250))
                 }
-                guard let self, self.pendingPictureInPictureStart else { return }
-                self.pendingPictureInPictureStart = false
+                guard let self, let controller, controller === self.pictureInPictureController,
+                      self.pendingPictureInPictureStart else { return }
+                self.tearDownPictureInPicture()
                 self.controls.showNotice("当前画面暂不支持画中画")
             }
         }
@@ -575,9 +596,11 @@ struct PlayerView: NSViewRepresentable {
             playerView?.isHidden = false
             unhideAfterPictureInPicture()
             // 画中画专用的播放图层在回位动画结束后再移除，避免和播放器自己的画面切换时闪一下。
-            Task { @MainActor [weak self] in
+            let oldController = pictureInPictureController
+            Task { @MainActor [weak self, weak oldController] in
                 try? await Task.sleep(for: .milliseconds(350))
-                guard let self, self.pictureInPictureController?.isPictureInPictureActive != true else { return }
+                guard let self, let oldController, oldController === self.pictureInPictureController,
+                      !self.pendingPictureInPictureStart, !oldController.isPictureInPictureActive else { return }
                 self.tearDownPictureInPicture()
             }
         }
@@ -623,6 +646,9 @@ struct PlayerView: NSViewRepresentable {
         view.player = player
         context.coordinator.playerView = view
         context.coordinator.pictureInPictureHost = container.pictureInPictureHost
+        container.pictureInPictureHost.onReturn = { [weak coordinator = context.coordinator] in
+            coordinator?.returnFromPictureInPicture()
+        }
         context.coordinator.sourcePlayer = player
         context.coordinator.controls.attach(player, live: onGoLive != nil)
         context.coordinator.danmakuItems = danmaku
@@ -1054,39 +1080,67 @@ private struct PiPCompletion: @unchecked Sendable {
     let handler: (Bool) -> Void
 }
 
-/// 画中画播放图层的宿主视图：不拦截鼠标，布局变化时让图层铺满自己。
+/// 只有画中画期间显示的返回按钮接收鼠标操作。
 final class PictureInPictureHostView: NSView {
     var playerLayer: AVPlayerLayer? {
         didSet {
             oldValue?.removeFromSuperlayer()
             if let playerLayer {
                 wantsLayer = true
-                layer?.addSublayer(playerLayer)
+                layer?.insertSublayer(playerLayer, at: 0)
                 syncLayerFrame()
             }
         }
     }
 
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    var onReturn: (() -> Void)?
+    private(set) var showingPlaceholder = false
 
-    private lazy var placeholder: NSTextField = {
-        let label = NSTextField(labelWithString: "画中画播放中")
-        label.font = .systemFont(ofSize: 15, weight: .medium)
-        label.textColor = NSColor.white.withAlphaComponent(0.7)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        label.isHidden = true
-        addSubview(label)
-        NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: centerXAnchor),
-            label.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
-        return label
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard showingPlaceholder, let hit = super.hitTest(point),
+              hit === returnButton || hit.isDescendant(of: returnButton) else { return nil }
+        return hit
+    }
+
+    private(set) lazy var returnButton: NSButton = {
+        let button = NSButton(title: "返回主播放器", target: self, action: #selector(requestReturn))
+        button.bezelStyle = .rounded
+        button.controlSize = .large
+        button.image = NSImage(systemSymbolName: "pip.exit", accessibilityDescription: nil)
+        button.imagePosition = .imageLeading
+        button.setAccessibilityLabel("返回主播放器")
+        button.toolTip = "结束画中画，保留当前播放进度"
+        return button
     }()
 
-    /// 画中画期间：黑底 + “画中画播放中”。
+    @objc private func requestReturn() {
+        guard showingPlaceholder else { return }
+        onReturn?()
+    }
+
+    private lazy var placeholder: NSStackView = {
+        let label = NSTextField(labelWithString: "画中画播放中")
+        label.font = .systemFont(ofSize: 15, weight: .medium)
+        label.textColor = NSColor.secondaryLabelColor
+        let panel = NSStackView(views: [label, returnButton])
+        panel.orientation = .vertical
+        panel.alignment = .centerX
+        panel.spacing = 12
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(panel)
+        NSLayoutConstraint.activate([
+            panel.centerXAnchor.constraint(equalTo: centerXAnchor),
+            panel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        return panel
+    }()
+
     func showPlaceholder(_ show: Bool) {
+        guard show != showingPlaceholder else { return }
+        showingPlaceholder = show
         wantsLayer = true
-        layer?.backgroundColor = show ? NSColor.black.cgColor : nil
+        layer?.backgroundColor = show ? NSColor(white: 0.075, alpha: 1).cgColor : nil
         placeholder.isHidden = !show
     }
 
