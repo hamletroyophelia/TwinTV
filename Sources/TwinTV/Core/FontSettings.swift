@@ -16,7 +16,7 @@ enum FontSettings {
     static var customFontsDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let bundleID = Bundle.main.bundleIdentifier ?? "com.wiliwili.mac"
+        let bundleID = ResourcePaths.storageIdentifier
         return base.appendingPathComponent(bundleID, isDirectory: true).appendingPathComponent("Fonts", isDirectory: true)
     }
 

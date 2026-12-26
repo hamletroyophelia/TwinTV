@@ -141,7 +141,32 @@ final class PlayQueueStore {
     private(set) var items: [PlayQueueItem] = []
     /// 当前正在播放的清单项 ID（正在播的视频不在清单里时为 nil）。
     private(set) var currentID: String?
+    private var bilibiliEnabled = true
+    private var youtubeEnabled = true
 
+    func configure(bilibili: Bool, youtube: Bool) {
+        guard bilibili || youtube else { return }
+        bilibiliEnabled = bilibili
+        youtubeEnabled = youtube
+        if loadingPlatform == .bilibili && !bilibili || loadingPlatform == .youtube && !youtube { stopFilling() }
+    }
+
+    func isEnabled(_ item: PlayQueueItem) -> Bool { item.isYouTube ? youtubeEnabled : bilibiliEnabled }
+
+    var firstPlayable: PlayQueueItem? {
+        if let pos = items.firstIndex(where: { $0.id == currentID }),
+           let candidate = items[pos...].first(where: { isEnabled($0) }) { return candidate }
+        return items.first { isEnabled($0) }
+    }
+
+    private(set) var filling = false
+    private(set) var loadingPlatform: RecPlatform?
+    private(set) var pageError: String?
+    private(set) var saveError: String?
+    @ObservationIgnored private var continuation: PlaylistCursor?
+    @ObservationIgnored private var fillingTask: Task<Void, Never>?
+    @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var seen = Set<String>()
     private let fileURL: URL
 
     private struct Snapshot: Codable, Sendable {
@@ -152,7 +177,7 @@ final class PlayQueueStore {
     private convenience init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.wiliwili.mac", isDirectory: true)
+        let dir = base.appendingPathComponent(ResourcePaths.storageIdentifier, isDirectory: true)
         self.init(storageURL: dir.appendingPathComponent("play-queue.json"))
     }
 
@@ -161,10 +186,89 @@ final class PlayQueueStore {
         load()
     }
 
+    /// First page is replaced atomically, then one save for each successful next page.
+    /// Page failures do not replace a working queue or discard the continuation.
+    @discardableResult
+    func startPlaylist(_ cards: [VideoCardItem], next: PlaylistCursor?) -> VideoCardItem? {
+        var included = Set<String>()
+        let entries = cards.compactMap { card -> PlayQueueItem? in
+            guard !card.isAd, let item = PlayQueueItem(card: card), isEnabled(item), included.insert(item.id).inserted else { return nil }
+            return item
+        }
+        guard let first = entries.first else { return nil }
+        stopFilling()
+        items = entries
+        currentID = first.id
+        seen = included
+        continuation = next
+        if next != nil { loadingPlatform = first.isYouTube ? .youtube : .bilibili }
+        save()
+        retryPage()
+        return first.cardItem
+    }
+
+    func retryPage() {
+        guard continuation != nil, !filling else { return }
+        let token = generation
+        pageError = nil
+        filling = true
+        fillingTask = Task { [weak self] in
+            while let cursor = self?.continuation, self?.generation == token {
+                do {
+                    let batch = try await cursor.fetch()
+                    guard let self, !Task.isCancelled, generation == token else { return }
+                    var additions: [PlayQueueItem] = []
+                    for card in batch.cards {
+                        if let item = PlayQueueItem(card: card), seen.insert(item.id).inserted {
+                            additions.append(item)
+                        }
+                    }
+                    continuation = batch.next
+                    if !additions.isEmpty {
+                        items.append(contentsOf: additions)
+                        save()
+                    }
+                } catch {
+                    guard let self, generation == token, !Task.isCancelled else { return }
+                    if error.isCancellation {
+                        continuation = nil
+                        pageError = "账号已切换，已停止加载。请重新打开播单。"
+                    } else {
+                        pageError = "第 \(cursor.page) 页加载失败，已保留前面的内容。"
+                    }
+                    break
+                }
+            }
+            guard let self, generation == token else { return }
+            filling = false
+            fillingTask = nil
+            if continuation == nil { seen = []; loadingPlatform = nil }
+        }
+    }
+
+    var canRetryPage: Bool { pageError != nil && continuation != nil }
+    func waitForPages() async { await fillingTask?.value }
+
+    func stopFilling() {
+        generation += 1
+        fillingTask?.cancel()
+        fillingTask = nil
+        continuation = nil
+        loadingPlatform = nil
+        filling = false
+        pageError = nil
+        seen = []
+    }
+
+    func waitingForNext(_ kind: PlayQueueItem.Kind) -> Bool {
+        (filling || pageError != nil) && items.last(where: { isEnabled($0) })?.kind == kind
+    }
+
     /// 追加到清单末尾；已在清单中则返回 false（不重复添加）。
     @discardableResult
     func append(_ item: PlayQueueItem) -> Bool {
         guard !items.contains(where: { $0.id == item.id }) else { return false }
+        if continuation != nil { seen.insert(item.id) }
         items.append(item)
         save()
         return true
@@ -172,6 +276,8 @@ final class PlayQueueStore {
 
     /// 排到“下一首”：插在当前播放项之后（当前不在清单里则插到队首）；已在清单里则移动到该位置。
     func playNext(_ item: PlayQueueItem) {
+        guard item.id != currentID else { return }
+        if continuation != nil { seen.insert(item.id) }
         if let existing = items.firstIndex(where: { $0.id == item.id }) {
             items.remove(at: existing)
         }
@@ -186,6 +292,7 @@ final class PlayQueueStore {
     func remove(id: String) {
         items.removeAll { $0.id == id }
         if currentID == id { currentID = nil }
+        if items.isEmpty { stopFilling() }
         save()
     }
 
@@ -202,6 +309,7 @@ final class PlayQueueStore {
     }
 
     func clear() {
+        stopFilling()
         items.removeAll()
         currentID = nil
         save()
@@ -225,7 +333,7 @@ final class PlayQueueStore {
     func nextAfter(kind: PlayQueueItem.Kind) -> PlayQueueItem? {
         let id = PlayQueueItem.canonicalID(for: kind)
         guard let i = items.firstIndex(where: { $0.id == id }), i + 1 < items.count else { return nil }
-        return items[i + 1]
+        return items[(i + 1)...].first { isEnabled($0) }
     }
 
     private func load() {
@@ -234,12 +342,18 @@ final class PlayQueueStore {
             from: fileURL,
             default: Snapshot(items: [], currentID: nil)
         ).value
-        items = snap.items
+        var ids = Set<String>()
+        items = snap.items.filter { $0.id == PlayQueueItem.canonicalID(for: $0.kind) && ids.insert($0.id).inserted }
         currentID = snap.currentID.flatMap { id in items.contains { $0.id == id } ? id : nil }
     }
 
+    func retrySave() { save() }
+
     private func save() {
         let snap = Snapshot(items: items, currentID: currentID)
-        try? AtomicJSONStore.save(snap, to: fileURL)
+        do {
+            try AtomicJSONStore.save(snap, to: fileURL)
+            saveError = nil
+        } catch { saveError = "清单未能写入磁盘，请检查可用空间。" }
     }
 }

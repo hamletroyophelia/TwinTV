@@ -17,6 +17,20 @@ enum RecPlatform: String, Codable, Sendable, CaseIterable {
     var authorNoun: String { self == .bilibili ? "UP 主" : "频道" }
 }
 
+/// All three recommendation stores take one snapshot of the active identity per operation.
+/// Inject an empty set for legacy fixtures and private test stores.
+final class RecommendationIdentities: @unchecked Sendable {
+    static let shared = RecommendationIdentities([.bilibili: "bili-guest", .youtube: "yt-guest"])
+    private let lock = NSLock()
+    private var scopes: [RecPlatform: String]
+    init(_ scopes: [RecPlatform: String] = [:]) { self.scopes = scopes }
+
+    func scope(_ platform: RecPlatform) -> String? { lock.withLock { scopes[platform] } }
+    func select(_ scope: String, for platform: RecPlatform) {
+        lock.withLock { scopes[platform] = scope }
+    }
+}
+
 /// 一次观看。
 struct WatchEvent: Codable, Sendable, Hashable {
     var platform: RecPlatform
@@ -41,6 +55,8 @@ struct WatchEvent: Codable, Sendable, Hashable {
     var liked: Bool? = nil
     var coined: Bool? = nil
     var favorited: Bool? = nil
+    /// 历史版本缺少归属，保留原始记录，不归入任何新身份。
+    var identity: String? = nil
 
     /// 实际有效观看时长（秒）：优先取记录的 `watchSeconds`，否则用 `watched * durationSeconds` 估算。
     var effectiveWatchSeconds: Double? {
@@ -256,7 +272,8 @@ struct InterestPeriod: Sendable, Hashable, Identifiable {
 
 /// 本机观看记录。线程安全；写盘在后台串行队列。
 final class InterestStore: @unchecked Sendable {
-    static let shared = InterestStore()
+    static let shared = InterestStore(identities: .shared)
+    private let identities: RecommendationIdentities
     /// 是否记录（设置里可关），默认开。
     static let collectKey = "recommend.collect"
     /// 记录变化时发出（界面刷新画像）。
@@ -269,7 +286,8 @@ final class InterestStore: @unchecked Sendable {
     private let io = DispatchQueue(label: "interest-store", qos: .utility)
     private let customFileURL: URL?
 
-    init(storageURL: URL? = nil) {
+    init(storageURL: URL? = nil, identities: RecommendationIdentities = .init()) {
+        self.identities = identities
         self.customFileURL = storageURL
     }
 
@@ -277,7 +295,7 @@ final class InterestStore: @unchecked Sendable {
         if let customFileURL { return customFileURL }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.wiliwili.mac", isDirectory: true)
+        let dir = base.appendingPathComponent(ResourcePaths.storageIdentifier, isDirectory: true)
         return dir.appendingPathComponent("interest-log.json")
     }
 
@@ -296,17 +314,20 @@ final class InterestStore: @unchecked Sendable {
     }
 
     /// 等待所有挂起的后台写盘完成（供测试与优雅退出使用）。
-    func flushForTesting() {
-        io.sync {}
-    }
+    func flush() { io.sync {} }
+    func flushForTesting() { flush() }
 
     /// 记录一次观看。同一天内紧接的元数据补全直接合并；超过 15 秒再次打开同一视频则累计观看次数。
-    func record(_ event: WatchEvent) {
+    func record(_ event: WatchEvent, scope: String? = nil) {
         guard UserDefaults.standard.object(forKey: Self.collectKey) as? Bool ?? true, !event.id.isEmpty else { return }
         lock.lock()
         loadIfNeeded()
+        let current = identities.scope(event.platform)
+        guard scope == nil || scope == current else { lock.unlock(); return }
+        var event = event
+        event.identity = current
         let day = Self.dayKey(event.time)
-        if let i = events.lastIndex(where: { $0.platform == event.platform && $0.id == event.id && Self.dayKey($0.time) == day }) {
+        if let i = events.lastIndex(where: { $0.platform == event.platform && $0.identity == current && $0.id == event.id && Self.dayKey($0.time) == day }) {
             let prev = events[i]
             var merged = event
             let isReopen = (event.time - prev.time) > 15
@@ -338,12 +359,15 @@ final class InterestStore: @unchecked Sendable {
         id: String,
         fraction: Double,
         watchedSeconds: Double? = nil,
-        durationSeconds: Double? = nil
+        durationSeconds: Double? = nil,
+        scope: String? = nil
     ) {
-        guard fraction.isFinite else { return }
+        guard UserDefaults.standard.object(forKey: Self.collectKey) as? Bool ?? true, fraction.isFinite else { return }
         lock.lock()
         loadIfNeeded()
-        if let i = events.lastIndex(where: { $0.platform == platform && $0.id == id }) {
+        let current = identities.scope(platform)
+        guard scope == nil || scope == current else { lock.unlock(); return }
+        if let i = events.lastIndex(where: { $0.platform == platform && $0.identity == current && $0.id == id }) {
             var changed = false
             if fraction > (events[i].watched ?? 0) + 0.05 {
                 events[i].watched = min(1, fraction)
@@ -367,18 +391,21 @@ final class InterestStore: @unchecked Sendable {
     /// 把点赞 / 投币 / 收藏写进该视频最近一条观看记录。没有记录时补一条，避免互动信号丢掉。
     /// 传入 nil 的项保持原样。只写本机兴趣日志。
     func markInteraction(
-        _ platform: RecPlatform, id: String, liked: Bool? = nil, coined: Bool? = nil, favorited: Bool? = nil
+        _ platform: RecPlatform, id: String, liked: Bool? = nil, coined: Bool? = nil, favorited: Bool? = nil, scope: String? = nil
     ) {
         guard UserDefaults.standard.object(forKey: Self.collectKey) as? Bool ?? true, !id.isEmpty else { return }
         guard liked != nil || coined != nil || favorited != nil else { return }
         lock.lock()
         loadIfNeeded()
-        if let i = events.lastIndex(where: { $0.platform == platform && $0.id == id }) {
+        let current = identities.scope(platform)
+        guard scope == nil || scope == current else { lock.unlock(); return }
+        if let i = events.lastIndex(where: { $0.platform == platform && $0.identity == current && $0.id == id }) {
             if let liked { events[i].liked = liked }
             if let coined { events[i].coined = coined }
             if let favorited { events[i].favorited = favorited }
         } else {
             var event = WatchEvent(platform: platform, id: id)
+            event.identity = current
             event.liked = liked
             event.coined = coined
             event.favorited = favorited
@@ -394,7 +421,8 @@ final class InterestStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         loadIfNeeded()
-        return events.filter { $0.platform == platform }
+        let identity = identities.scope(platform)
+        return events.filter { $0.platform == platform && $0.identity == identity }
     }
 
     /// 最近 `days` 天的画像；`days` 为 nil 时是全部记录。
@@ -437,10 +465,11 @@ final class InterestStore: @unchecked Sendable {
     }
 
     /// 清除一个平台的画像数据。
-    func clear(_ platform: RecPlatform) {
+    func clear(_ platform: RecPlatform, scope: String? = nil) {
         lock.lock()
         loadIfNeeded()
-        events.removeAll { $0.platform == platform }
+        let identity = scope ?? identities.scope(platform)
+        events.removeAll { $0.platform == platform && $0.identity == identity }
         enqueueSaveLocked(events)
         lock.unlock()
         NotificationCenter.default.post(name: Self.didChange, object: nil)
@@ -514,18 +543,23 @@ enum RecMode: String, CaseIterable, Sendable, Hashable {
 
 /// 用户主动星标「优先推荐」的博主列表（按平台分存本机 UserDefaults，不上传）。
 final class CreatorPreferenceStore: @unchecked Sendable {
-    static let shared = CreatorPreferenceStore()
+    static let shared = CreatorPreferenceStore(identities: .shared)
+    private let identities: RecommendationIdentities
 
     private let lock = NSLock()
     private let defaults: UserDefaults
     private let keyPrefix: String
 
-    init(defaults: UserDefaults = .standard, keyPrefix: String = "recommend.boostedCreators.") {
+    init(defaults: UserDefaults = .standard, keyPrefix: String = "recommend.boostedCreators.",
+         identities: RecommendationIdentities = .init()) {
+        self.identities = identities
         self.defaults = defaults
         self.keyPrefix = keyPrefix
     }
 
-    private func storageKey(_ platform: RecPlatform) -> String { keyPrefix + platform.rawValue }
+    private func storageKey(_ platform: RecPlatform) -> String {
+        keyPrefix + platform.rawValue + (identities.scope(platform).map { "." + $0 } ?? "")
+    }
 
     func boostedAuthors(_ platform: RecPlatform) -> [String] {
         lock.lock()
@@ -547,7 +581,8 @@ final class CreatorPreferenceStore: @unchecked Sendable {
         let name = author.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return false }
         lock.lock()
-        var list = defaults.stringArray(forKey: storageKey(platform)) ?? []
+        let key = storageKey(platform)
+        var list = defaults.stringArray(forKey: key) ?? []
         let added: Bool
         if let idx = list.firstIndex(of: name) {
             list.remove(at: idx)
@@ -557,7 +592,7 @@ final class CreatorPreferenceStore: @unchecked Sendable {
             if list.count > 60 { list.removeLast(list.count - 60) }
             added = true
         }
-        defaults.set(list, forKey: storageKey(platform))
+        defaults.set(list, forKey: key)
         lock.unlock()
         NotificationCenter.default.post(name: InterestStore.didChange, object: nil)
         return added

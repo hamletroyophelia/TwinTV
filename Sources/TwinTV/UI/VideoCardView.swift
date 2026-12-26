@@ -6,12 +6,25 @@ import SwiftUI
 /// B 站与 YouTube 的卡片都用它。
 struct VideoCardView: View, Equatable {
     let item: VideoCardItem
+    @Environment(\.displayScale) private var scale
     @State private var hovering = false
     /// 封面这次加载结束（成功或失败）。之前在灰色占位上就叠深色渐变和白字，加载慢时整屏是脏灰块。
     @State private var coverFinished = false
 
+    /// 内存缓存已命中的卡片首帧即就绪，无需挂载微光动画或再做一次淡入状态切换。
+    private var isCoverReady: Bool {
+        if coverFinished { return true }
+        guard let url = item.cover else { return true }
+        return ImagePipeline.shared.cached(url, pixelWidth: Int(340 * scale)) != nil
+    }
+
     /// 内容没变就不重算：推荐流追加一页时，已经在屏幕上的卡片不再重新求值。
     nonisolated static func == (a: VideoCardView, b: VideoCardView) -> Bool { a.item == b.item }
+
+    private var youtube: Bool {
+        if case .youtube = item.target { return true }
+        return false
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -20,11 +33,12 @@ struct VideoCardView: View, Equatable {
                 Text(item.title)
                     .font(TwinFont.cardTitle)
                     .lineSpacing(1.5)
-                    .lineLimit(2, reservesSpace: true)
+                    .lineLimit(2)
                     .multilineTextAlignment(.leading)
-                    .foregroundStyle(hovering ? TwinTheme.bilibiliText : .primary)
+                    .foregroundStyle(hovering ? (youtube ? TwinTheme.youtubeText : TwinTheme.bilibiliText) : .primary)
                 footer
             }
+            .frame(minHeight: 2.5 * TwinFont.Size.cardTitle + 25, alignment: .topLeading)
             .padding(.horizontal, 3)
             .padding(.top, 9)
         }
@@ -42,7 +56,9 @@ struct VideoCardView: View, Equatable {
             }
             // 播放数、时长随封面一起出现；加载失败时也显示（此时压在灰底上，仍有渐变保证可读）。
             .overlay(alignment: .bottom) {
-                if coverFinished { statsBar.transition(.opacity) }
+                if isCoverReady, !item.viewCount.isEmpty || !item.danmakuCount.isEmpty || !item.rightBottomBadge.isEmpty {
+                    statsBar.transition(.opacity)
+                }
             }
             .overlay(alignment: .topTrailing) {
                 if let mark = item.promotionMark {
@@ -63,7 +79,7 @@ struct VideoCardView: View, Equatable {
 
     /// 封面加载中是与骨架屏一样的微光；加载结束后是静止的灰底（失败时留着）。
     @ViewBuilder private var coverPlaceholder: some View {
-        if coverFinished {
+        if isCoverReady {
             TwinTheme.placeholder
         } else {
             TwinTheme.placeholder.twinShimmer()
@@ -107,7 +123,9 @@ struct VideoCardView: View, Equatable {
                     .padding(.vertical, 1.5)
                     .background(TwinTheme.yellow1, in: RoundedRectangle(cornerRadius: TwinRadius.badge))
                     .fixedSize()
-            } else {
+            } else if youtube, !item.author.isEmpty {
+                Image(systemName: "play.rectangle").font(TwinFont.meta).foregroundStyle(TwinTheme.fontGrey)
+            } else if !item.author.isEmpty {
                 TwinIcon(name: "widget-up", fallback: "person.crop.square", size: 13)
                     .foregroundStyle(TwinTheme.fontGrey)
             }

@@ -2,9 +2,8 @@ import CryptoKit
 import Foundation
 import Observation
 
-/// 空降助手（双平台统一）：
+/// 空降助手：
 /// - 哔哩哔哩：Re:BilibiliSponsorBlock 社区空降节点（自动发现、择优与故障切换；无数据时回退本地弹幕/评论识别）
-/// - YouTube：SponsorBlock（sponsor.ajay.app）
 /// 隐私：仅发送视频 ID 的 SHA-256 前 4 位（k-匿名查询），在本地按视频 ID 与分 P（cid）精确筛选。
 enum SponsorBlock {
     enum Category: String, CaseIterable, Identifiable, Sendable {
@@ -371,24 +370,6 @@ enum SponsorBlock {
         await bilibiliData(bvid: bvid, cid: cid).segments
     }
 
-    /// 取 YouTube 视频的空降片段与高能空降点（sponsor.ajay.app，k-匿名查询）。
-    static func youtubeData(videoID: String) async -> VideoData {
-        guard !videoID.isEmpty else { return VideoData() }
-        let prefix = hashPrefix(for: videoID)
-        var components = URLComponents(string: "https://sponsor.ajay.app/api/skipSegments/\(prefix)")
-        let categories = Category.allCases.map(\.rawValue) + ["poi_highlight"]
-        let categoriesJSON = (try? JSONSerialization.data(withJSONObject: categories))
-            .flatMap { String(data: $0, encoding: .utf8) } ?? "[\"sponsor\",\"selfpromo\",\"interaction\",\"intro\",\"outro\"]"
-        components?.queryItems = [
-            URLQueryItem(name: "categories", value: categoriesJSON),
-            URLQueryItem(name: "actionTypes", value: "[\"skip\",\"poi\"]"),
-        ]
-        guard let url = components?.url else { return VideoData() }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 8
-        guard let (data, _) = await NetClient.fetch(request) else { return VideoData() }
-        return parseVideoData(data: data, videoID: videoID, cid: nil)
-    }
 }
 
 /// Re:BilibiliSponsorBlock 社区节点路由器：自动拉取并缓存节点列表、熔断退避与多节点故障切换。
@@ -654,7 +635,7 @@ final class SponsorBlockHealth {
     }
 }
 
-/// 跨平台共用的空降跳过状态机（B 站与 YouTube 播放器共用，纯值类型便于单元测试）。
+/// 哔哩哔哩空降跳过状态机。
 struct SponsorSkipEngine: Sendable, Equatable {
     enum Evaluation: Equatable, Sendable {
         case none

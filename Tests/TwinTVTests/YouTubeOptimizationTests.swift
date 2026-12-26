@@ -4,6 +4,20 @@ import Testing
 
 @Suite("YouTube 与播放器去重优化")
 struct YouTubeOptimizationTests {
+    @Test("有限的公开频道内容交错排列并保留全部条目")
+    func interleaveFiniteChannelFeed() {
+        let input = (0..<60).map { i in
+            VideoCardItem(youtube: .init(id: String(format: "%011d", i), title: "Demo", channel: "Channel \(i / 15)"))
+        }
+        let ordered = RecTuning.diversify(input, cap: nil)
+        #expect(ordered.count == input.count)
+        #expect(Set(ordered.prefix(4).map(\.authorName)).count == 4)
+        #expect(Set(ordered.map(\.id)) == Set(input.map(\.id)))
+        #expect(zip(ordered, ordered.dropFirst()).allSatisfy { $0.authorName != $1.authorName })
+        #expect(RecTuning.diversify(input, cap: 3).count == 12)
+        #expect(RecTuning.diversify(Array(input.prefix(15)), cap: nil).count == 15)
+    }
+
     @Test("提取各类 YouTube 链接中的 11 位视频 ID")
     func extractVideoIDFromSupportedURLs() {
         let cases: [(String, String?)] = [
@@ -23,58 +37,19 @@ struct YouTubeOptimizationTests {
         }
     }
 
-    @Test("parseWatchInfo 正确解析已点赞与已订阅状态")
-    func parseWatchInfoParsesLikeAndSubscribeState() {
-        let json: [String: Any] = [
-            "contents": [
-                "videoPrimaryInfoRenderer": [
-                    "title": ["simpleText": "Test Video"]
-                ],
-                "videoSecondaryInfoRenderer": [
-                    "owner": [
-                        "videoOwnerRenderer": [
-                            "title": ["simpleText": "Test Channel"],
-                            "navigationEndpoint": ["browseEndpoint": ["browseId": "UC1234567890"]],
-                        ]
-                    ],
-                    "subscribeButton": [
-                        "subscribeButtonRenderer": [
-                            "subscribed": true
-                        ]
-                    ],
-                ],
-                "likeButtonViewModel": [
-                    "toggleButtonViewModel": [
-                        "isToggled": true,
-                        "defaultButtonViewModel": [
-                            "buttonViewModel": ["title": "1.2万"]
-                        ],
-                    ]
-                ],
-            ]
-        ]
-
-        let info = YouTubeAPI.parseWatchInfo(json, videoID: "dQw4w9WgXcQ")
-        #expect(info.title == "Test Video")
-        #expect(info.channelID == "UC1234567890")
-        #expect(info.likes == "1.2万")
-        #expect(info.isLiked == true)
-        #expect(info.isSubscribed == true)
+    @Test("官方视频资料保留点赞统计、本机操作与官方操作分开")
+    func watchStatistics() throws {
+        let page = try YouTubeDataClient.decode(Data(#"{"items":[{"id":"AAAAAAAAAAA","snippet":{"title":"Title","description":"About","channelId":"UCname"},"statistics":{"viewCount":"48","likeCount":"32"}}]}"#.utf8), status: 200)
+        let item = try #require(page.items.first)
+        #expect(item.statistics?.likeCount == "32" && item.video?.views == "48")
+        #expect(item.snippet?.description == "About" && item.video?.channelID == "UCname")
     }
 
-    @Test("parseWatchInfo 支持 likeStatusEntity 与 subscribeButtonViewModel")
-    func parseWatchInfoParsesModernViewModels() {
-        let json: [String: Any] = [
-            "contents": [
-                "videoSecondaryInfoRenderer": [
-                    "subscribeButtonViewModel": ["isSubscribed": true]
-                ],
-                "likeStatusEntity": ["likeStatus": "LIKE"],
-            ]
-        ]
-        let info = YouTubeAPI.parseWatchInfo(json, videoID: "dQw4w9WgXcQ")
-        #expect(info.isLiked == true)
-        #expect(info.isSubscribed == true)
+    @Test("YouTube 直播流与已结束录像状态不同")
+    func liveAndEnded() throws {
+        let page = try YouTubeDataClient.decode(Data(#"{"items":[{"id":"AAAAAAAAAAA","snippet":{"title":"Live","liveBroadcastContent":"live"},"liveStreamingDetails":{"activeLiveChatId":"chat"}},{"id":"BBBBBBBBBBB","snippet":{"title":"Archive"},"liveStreamingDetails":{"actualStartTime":"1","actualEndTime":"2"}}]}"#.utf8), status: 200)
+        #expect(page.items.compactMap(\.video).map(\.isLive) == [true,false])
+        #expect(page.items.first?.liveStreamingDetails?.activeLiveChatId == "chat")
     }
 
     @Test("YouTube 播放页与嵌入播放器不再调用 NSWorkspace.shared.open 跳转外部浏览器")
@@ -110,163 +85,42 @@ struct YouTubeOptimizationTests {
         #expect(PlayerPreferences.action(for: .doubleClick) == .fullScreen)
     }
 
-    @Test("extractJSONObject 正确从 watch HTML 中提取 ytInitialData（含嵌套花括号与转义引号）")
-    func extractJSONObjectParsesWatchInitialData() throws {
-        let html = """
-            <html><script>var ytInitialData = {"contents":{"title":"hello {world} \\"ok\\""},"count":42};</script></html>
-            """
-        let obj = try #require(YouTubeAPI.extractJSONObject(from: html, after: "var ytInitialData ="))
-        #expect((obj["count"] as? Int) == 42)
-        let contents = try #require(obj["contents"] as? [String: Any])
-        #expect((contents["title"] as? String) == "hello {world} \"ok\"")
+    @Test("公开 Atom 频道支持 UTF-8 实体、重复项和有效视频校验")
+    func parsePublicFeed() throws {
+        let channel = "UCLA_DiR1FfKNvjuUpBHmylQ"
+        let entry = """
+        <entry><yt:videoId>xyz_ABC-123</yt:videoId><yt:channelId>\(channel)</yt:channelId>
+        <title>空间站 &amp; Science</title><author><name>NASA</name></author><published>2026-12-24T12:34:56Z</published>
+        <media:thumbnail url="https://i.ytimg.com/vi/xyz_ABC-123/hqdefault.jpg"/><media:statistics views="492"/></entry>
+        """
+        let xml = """
+        <feed xmlns:yt="urn:yt" xmlns:media="urn:media"><title>NASA</title>
+        \(entry)\(entry)<entry><yt:videoId>invalid</yt:videoId><title>X</title></entry></feed>
+        """
+        let feed = try YouTubePublicFeed.parse(Data(xml.utf8), channel: channel)
+        #expect(feed.videos.count == 1 && feed.name == "NASA")
+        let video = try #require(feed.videos.first)
+        #expect(video.title == "空间站 & Science" && video.channelID == channel)
+        #expect(video.views == "492" && video.published == "2026-12-24")
+        #expect(video.thumbnail == "https://i.ytimg.com/vi/xyz_ABC-123/hqdefault.jpg")
     }
 
-    @Test("parsePage 忽略 header chipBar 与频道简介弹窗里的 continuation，只取列表分页 token")
-    func parsePageSkipsHeaderAndChipContinuations() {
-        let json: [String: Any] = [
-            "header": [
-                "searchHeaderRenderer": [
-                    "chipBar": [
-                        "chipCloudRenderer": [
-                            "chips": [[
-                                "chipCloudChipRenderer": [
-                                    "navigationEndpoint": [
-                                        "continuationCommand": ["token": "WRONG_CHIP_TOKEN"]
-                                    ]
-                                ]
-                            ]]
-                        ]
-                    ]
-                ],
-                "pageHeaderRenderer": [
-                    "content": [
-                        "showEngagementPanelEndpoint": [
-                            "engagementPanel": [
-                                "continuationItemRenderer": [
-                                    "continuationEndpoint": [
-                                        "continuationCommand": ["token": "WRONG_ABOUT_TOKEN"]
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ]
-                ],
-            ],
-            "contents": [
-                "richGridRenderer": [
-                    "header": [
-                        "chipBarViewModel": [
-                            "chips": [[
-                                "continuationCommand": ["token": "WRONG_SORT_TOKEN"]
-                            ]]
-                        ]
-                    ],
-                    "contents": [
-                        [
-                            "continuationItemRenderer": [
-                                "continuationEndpoint": [
-                                    "continuationCommand": ["token": "REAL_PAGE_TOKEN"]
-                                ]
-                            ]
-                        ]
-                    ],
-                ]
-            ],
-        ]
-        let page = YouTubeAPI.parsePage(json)
-        #expect(page.continuation == "REAL_PAGE_TOKEN")
+    @Test("只使用服务端顶层分页标记，忽略条目内额外字段")
+    func pageUsesTopLevelToken() throws {
+        let page = try YouTubeDataClient.decode(Data(#"{"items":[{"nextPageToken":"bad","id":{"videoId":"Abcdefg1234"},"snippet":{"title":"Clip"}}],"nextPageToken":"good"}"#.utf8), status: 200)
+        #expect(page.nextPageToken == "good")
+        #expect(page.items.first?.video?.id == "Abcdefg1234")
     }
 
-    @Test("parseLockup 正确区分频道页单行元数据、相关推荐双行元数据与直播徽标")
-    func parseLockupHandlesChannelSingleRowAndLiveBadge() {
-        let json: [String: Any] = [
-            "contents": [
-                [
-                    "lockupViewModel": [
-                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
-                        "contentId": "hUYP14z7zOQ",
-                        "contentImage": [
-                            "thumbnailViewModel": [
-                                "image": ["sources": [["url": "//i.ytimg.com/vi/hUYP14z7zOQ/hq720.jpg"]]],
-                                "overlays": [[
-                                    "thumbnailBadgeViewModel": [
-                                        "text": "23:06",
-                                        "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT",
-                                    ]
-                                ]],
-                            ]
-                        ],
-                        "metadata": [
-                            "lockupMetadataViewModel": [
-                                "title": ["content": "现实版电子游戏！"],
-                                "metadata": [
-                                    "contentMetadataViewModel": [
-                                        "metadataRows": [[
-                                            "metadataParts": [
-                                                ["text": ["content": "7175万次观看"]],
-                                                ["text": ["content": "8天前"]],
-                                            ]
-                                        ]]
-                                    ]
-                                ],
-                            ]
-                        ],
-                    ]
-                ],
-                [
-                    "lockupViewModel": [
-                        "contentType": "LOCKUP_CONTENT_TYPE_VIDEO",
-                        "contentId": "live1234567",
-                        "contentImage": [
-                            "thumbnailViewModel": [
-                                "image": ["sources": [["url": "https://i.ytimg.com/vi/live1234567/hq720.jpg"]]],
-                                "overlays": [[
-                                    "thumbnailBadgeViewModel": [
-                                        "text": "直播",
-                                        "badgeStyle": "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE",
-                                    ]
-                                ]],
-                            ]
-                        ],
-                        "metadata": [
-                            "lockupMetadataViewModel": [
-                                "title": ["content": "24/7 Lofi Stream"],
-                                "image": [
-                                    "decoratedAvatarViewModel": [
-                                        "browseEndpoint": ["browseId": "UCSJ4gkVC6NrvII8umztf0Ow"]
-                                    ]
-                                ],
-                                "metadata": [
-                                    "contentMetadataViewModel": [
-                                        "metadataRows": [
-                                            ["metadataParts": [["text": ["content": "Lofi Girl"]]]],
-                                            ["metadataParts": [["text": ["content": "2.1万人正在观看"]]]],
-                                        ]
-                                    ]
-                                ],
-                            ]
-                        ],
-                    ]
-                ],
-            ]
-        ]
-
-        let page = YouTubeAPI.parsePage(json)
-        #expect(page.videos.count == 2)
-
-        let channelVideo = page.videos.first { $0.id == "hUYP14z7zOQ" }
-        #expect(channelVideo?.channel == "")
-        #expect(channelVideo?.views == "7175万次观看")
-        #expect(channelVideo?.published == "8天前")
-        #expect(channelVideo?.duration == "23:06")
-        #expect(channelVideo?.thumbnail == "https://i.ytimg.com/vi/hUYP14z7zOQ/hq720.jpg")
-        #expect(channelVideo?.isLive == false)
-
-        let liveVideo = page.videos.first { $0.id == "live1234567" }
-        #expect(liveVideo?.channel == "Lofi Girl")
-        #expect(liveVideo?.channelID == "UCSJ4gkVC6NrvII8umztf0Ow")
-        #expect(liveVideo?.views == "2.1万人正在观看")
-        #expect(liveVideo?.isLive == true)
-        #expect(liveVideo?.duration == "")
+    @Test("公开频道与链接拒绝伪造域名、跨频道条目和非频道响应")
+    func channelInputAndFeedValidation() throws {
+        let id = "UCLA_DiR1FfKNvjuUpBHmylQ"
+        #expect(YouTubeAPI.channelID("https://www.youtube.com/channel/\(id)/videos") == id)
+        #expect(YouTubeAPI.channelID("https://notyoutube.com/channel/\(id)") == nil)
+        #expect(YouTubeAPI.channelID("UCx") == nil)
+        let xml = #"<feed xmlns:yt="urn:yt"><title>Feed</title><entry><yt:channelId>wrong</yt:channelId><yt:videoId>AAAAAAAAAAA</yt:videoId><title>test</title></entry></feed>"#
+        #expect(try YouTubePublicFeed.parse(Data(xml.utf8), channel: id).videos.isEmpty)
+        #expect(throws: BiliError.self) { try YouTubePublicFeed.parse(Data("<html/>".utf8), channel: id) }
+        #expect(throws: BiliError.self) { try YouTubePublicFeed.parse(Data("<!DOCTYPE feed><feed/>".utf8), channel: id) }
     }
 }

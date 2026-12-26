@@ -52,9 +52,16 @@ struct VideoCardItem: Identifiable, Hashable, Sendable {
     let target: Target
     /// 广告卡片（广告网页或推广视频）；“去除广告”打开时网格不显示它们。
     var isAd = false
+    /// Link-only overrides. Queue entries and ordinary taps do not inherit them.
+    var startTime: Double? = nil
+    var initialPart: Int? = nil
+    /// 精确定位下载的分 P 或剧集，避免依赖在线详情。
+    var downloadCID: UInt64? = nil
     /// 时长（秒）与 UP 主 / 频道名：内容过滤与本地算法重排用（FeedFilter / BiliFeedRanker）。
     var durationSeconds: Int? = nil
     var authorName = ""
+    var channelID = ""
+    var ownerID: UInt64 = 0
     var viewCountRaw: Int? = nil
     var danmakuCountRaw: Int? = nil
     var pubdate: Int? = nil
@@ -91,6 +98,7 @@ extension VideoCardItem {
                 reason: r.reason.content, promotionMark: nil, target: .video(bvid: r.bvid))
             durationSeconds = r.duration
             authorName = r.owner.name
+            ownerID = r.owner.mid
             viewCountRaw = r.stat.view
             danmakuCountRaw = r.stat.danmaku
             pubdate = r.pubdate
@@ -109,6 +117,7 @@ extension VideoCardItem {
             reason: r.reason.content, promotionMark: nil, target: .video(bvid: r.bvid))
         durationSeconds = r.duration
         authorName = r.owner.name
+        ownerID = r.owner.mid
         viewCountRaw = r.stat.view
         danmakuCountRaw = r.stat.danmaku
         pubdate = r.pubdate
@@ -119,9 +128,15 @@ extension VideoCardItem {
 
     /// “mm:ss” / “h:mm:ss” → 秒。
     static func seconds(_ text: String) -> Int? {
-        let parts = text.split(separator: ":").compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-        guard !parts.isEmpty, parts.count <= 3 else { return nil }
-        return parts.reduce(0) { $0 * 60 + $1 }
+        let parts = text.split(separator: ":", omittingEmptySubsequences: false)
+        guard (1...3).contains(parts.count) else { return nil }
+        var seconds = 0
+        for part in parts {
+            guard let value = Int(part.trimmingCharacters(in: .whitespaces)),
+                  value >= 0, seconds <= (Int.max - value) / 60 else { return nil }
+            seconds = seconds * 60 + value
+        }
+        return seconds
     }
 
     /// 上游：有发布时间时显示“用户名·相对时间”。

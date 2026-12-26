@@ -82,15 +82,28 @@ final class EnhancedVideoView: NSView {
         super.viewDidMoveToWindow()
         // 进了窗口（可能是被挡住的窗口）：先按当前的电量 / 发热重新配置（期间条件可能变过），再按可见性决定。
         reconfigure()
-        RenderGovernor.apply(RenderGovernor.decision(.enhance, for: self), to: link)
+        updateDisplayLinkPause()
     }
 
     @objc private func renderConditionsChanged() {
         Task { @MainActor in
             // 低电量 / 发热变化可能让增强该停或该恢复；窗口可见性只暂停这条线路，不拆管线。
             self.reconfigure()
-            RenderGovernor.apply(RenderGovernor.decision(.enhance, for: self), to: self.link)
+            self.updateDisplayLinkPause()
         }
+    }
+
+    private var playStateObservation: NSKeyValueObservation?
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private func updateDisplayLinkPause() {
+        guard let link else { return }
+        let base = RenderGovernor.decision(.enhance, for: self)
+        let shouldRun = base.run && player?.timeControlStatus == .playing
+        RenderGovernor.apply(RenderDecision(run: shouldRun, maxFPS: base.maxFPS), to: link)
     }
 
     /// 设置里开着增强，但被低电量 / 发热暂停了。
@@ -122,11 +135,15 @@ final class EnhancedVideoView: NSView {
         itemObservation = player.observe(\.currentItem, options: [.initial, .new]) { [weak self] player, _ in
             Task { @MainActor in self?.reconfigure() }
         }
+        playStateObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor in self?.updateDisplayLinkPause() }
+        }
     }
 
     func detach() {
         stop()
         itemObservation = nil
+        playStateObservation = nil
         player = nil
     }
 
@@ -175,7 +192,7 @@ final class EnhancedVideoView: NSView {
         let link = displayLink(target: self, selector: #selector(tick))
         link.add(to: .main, forMode: .common)
         self.link = link
-        RenderGovernor.apply(RenderGovernor.decision(.enhance, for: self), to: link)
+        updateDisplayLinkPause()
         active = true
         isHidden = false
         setStatus("")

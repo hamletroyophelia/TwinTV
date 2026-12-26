@@ -1,8 +1,7 @@
 import SwiftUI
 
 /// 独立的双平台音乐页面（侧栏「音乐」栏目，`⌘7`）：
-/// 聚合 B 站音乐区排行榜、YouTube 4K 音乐 MV、专属音乐搜索、播放队列与在线同步歌词检索；
-/// 点击任意歌曲直接以「音乐模式 + 同步双语歌词」播放。
+/// 哔哩哔哩使用听歌模式。YouTube 使用可见的官方视频播放器。
 struct MusicTabView: View {
     enum Tab: String, CaseIterable, Hashable {
         case discover = "发现音乐"
@@ -21,11 +20,23 @@ struct MusicTabView: View {
 
     let onPlayMusic: (VideoCardItem) -> Void
     @State private var tab: Tab = .discover
+    @State private var account = YouTubeAccount.shared
+    @State private var searchQuery = ""
+    @State private var searchIssue: String?
+    @State private var musicTask: Task<Void, Never>?
+    @State private var lyricsTask: Task<Void, Never>?
+    @State private var previewTask: Task<Void, Never>?
+    @State private var searchedLyrics = false
+    @State private var loadingPreview = false
+    @State private var confirmClear = false
     @State private var sourceFilter: SourceFilter = .all
     @State private var biliMusic = FeedPresenter.oneShot { try await BiliAPI.getHotsRank(rid: 3) }
     @State private var ytMusic = FeedPresenter { page, _ in
         guard page == 1 else { return .init(items: [], noMore: true) }
-        let res = try await YouTubeAPI.search("official music video")
+        let language = await MainActor.run {
+            YouTubeSectionView.resolvedLanguage(UserDefaults.standard.string(forKey: YouTubeSectionView.contentLanguageKey) ?? "auto")
+        }
+        let res = try await YouTubeAPI.charts(category: "10", language: language, continuation: nil)
         return .init(items: res.videos.filter { !$0.isLive }.map { VideoCardItem(youtube: $0) }, noMore: true)
     }
     @State private var searchText = ""
@@ -55,10 +66,25 @@ struct MusicTabView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .top, spacing: 0) { header }
         .twinToast(toasts)
-        .onAppear {
+        .task(id: "\(bilibiliOn)|\(youtubeOn)|\(account.sessionVersion)|\(AccountModel.shared.sessionVersion)") {
+            clearSearch()
+            searchText = ""
+            lyricsQuery = ""
+            sourceFilter = bilibiliOn && youtubeOn ? .all : (bilibiliOn ? .bilibili : .youtube)
             if bilibiliOn { biliMusic.loadIfNeeded() }
-            if youtubeOn { ytMusic.loadIfNeeded() }
+            else { biliMusic.cancel() }
+            if youtubeOn && account.dataAvailable { ytMusic.requestData(refresh: true) }
+            else { ytMusic.cancel() }
         }
+        .onChange(of: sourceFilter) { if !searchQuery.isEmpty { performMusicSearch() } }
+        .onChange(of: searchText) { if !searchQuery.isEmpty { clearSearch() } }
+        .onChange(of: lyricsQuery) { resetLyrics() }
+        .onDisappear {
+            musicTask?.cancel()
+            lyricsTask?.cancel()
+            previewTask?.cancel()
+        }
+        .queueClearConfirmation($confirmClear, store: queue)
     }
 
     private var header: some View {
@@ -74,7 +100,7 @@ struct MusicTabView: View {
                         TextField("搜索歌曲 / 歌手 / MV…", text: $searchText)
                             .textFieldStyle(.plain)
                             .font(TwinFont.body)
-                            .frame(width: 210)
+                            .frame(minWidth: 100, idealWidth: 210, maxWidth: 230)
                             .onSubmit { performMusicSearch() }
                         if !searchText.isEmpty {
                             Button {
@@ -97,9 +123,9 @@ struct MusicTabView: View {
     }
 
     private var combinedItems: [VideoCardItem] {
-        if !searchResults.isEmpty { return searchResults }
+        if !searchQuery.isEmpty { return searchResults }
         let bili = bilibiliOn ? biliMusic.items : []
-        let yt = youtubeOn ? ytMusic.items : []
+        let yt = youtubeOn && account.dataAvailable ? ytMusic.items : []
         switch sourceFilter {
         case .bilibili: return bili
         case .youtube: return yt
@@ -114,96 +140,72 @@ struct MusicTabView: View {
         }
     }
 
-    private var heroAccent: Color {
-        sourceFilter == .youtube ? TwinTheme.youtube : TwinTheme.bilibili
+    private var featuredCoverURL: URL? { combinedItems.first?.cover }
+
+    private var showBili: Bool { bilibiliOn && sourceFilter != .youtube }
+    private var showYouTube: Bool { youtubeOn && sourceFilter != .bilibili }
+    private var textForSource: String {
+        if !showBili { return "YouTube 视频在官方播放器中打开" }
+        if !showYouTube { return "播放时可导入本机 LRC 歌词" }
+        return "哔哩哔哩听歌模式 · YouTube 视频播放"
     }
 
-    private var featuredCoverURL: URL? {
-        queue.items.first?.cover ?? combinedItems.first?.cover
+    private var musicHeader: some View {
+        HStack(spacing: TwinSpacing.m) {
+            VStack(alignment: .leading, spacing: TwinSpacing.xs) {
+                Label(searchQuery.isEmpty ? "音乐推荐" : "「\(searchQuery)」", systemImage: "music.note.list")
+                    .font(TwinFont.sectionTitle).lineLimit(1)
+                Text(textForSource).font(TwinFont.small).foregroundStyle(.secondary)
+                    .lineLimit(2).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+            if bilibiliOn && youtubeOn {
+                ForEach(SourceFilter.allCases) { f in
+                    TwinChip(title: f.rawValue, selected: sourceFilter == f,
+                             accent: f == .youtube ? TwinTheme.youtube : TwinTheme.bilibili) {
+                        sourceFilter = f
+                    }
+                }
+            }
+            TwinIconButton(systemImage: "arrow.clockwise", help: "刷新音乐列表") { refreshMusic() }
+        }
+        .padding(.vertical, TwinSpacing.s)
+    }
+
+    private var loading: Bool {
+        if !searchQuery.isEmpty { return searching }
+        return (showBili && biliMusic.state == .loading) || (showYouTube && account.dataAvailable && ytMusic.state == .loading)
+    }
+
+    private var issue: String? {
+        if !searchQuery.isEmpty { return searchIssue }
+        if showBili, case .error(let message) = biliMusic.state { return message }
+        if showYouTube, account.dataAvailable, case .error(let message) = ytMusic.state { return message }
+        return nil
     }
 
     private var discoverBody: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: TwinSpacing.l) {
-                // 顶部动态流光音乐横幅与来源切换
-                let bannerShape = RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous)
-                ZStack {
-                    FluidAmbientBackground(
-                        coverURL: featuredCoverURL,
-                        accent: heroAccent,
-                        isPlaying: true
-                    )
-                    LinearGradient(
-                        colors: [
-                            Color.black.opacity(0.36),
-                            Color.black.opacity(0.56),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
-
-                    HStack(spacing: TwinSpacing.m) {
-                        if let coverURL = featuredCoverURL {
-                            RemoteImage(url: coverURL, width: 140)
-                                .scaledToFill()
-                                .frame(width: 52, height: 52)
-                                .clipShape(RoundedRectangle(cornerRadius: TwinRadius.control, style: .continuous))
-                                .twinSpecularGlass(
-                                    in: RoundedRectangle(cornerRadius: TwinRadius.control, style: .continuous),
-                                    accent: heroAccent,
-                                    onMedia: true
-                                )
-                        }
-                        VStack(alignment: .leading, spacing: TwinSpacing.xs) {
-                            Label("双台音乐空间", systemImage: "music.note.list")
-                                .font(TwinFont.videoTitle)
-                                .foregroundStyle(.white)
-                            Text("点击任意曲目直接进入「听歌模式 · 同步双语歌词」，支持 B 站纯音频省流与本地 .lrc 导入")
-                                .font(TwinFont.small)
-                                .foregroundStyle(Color.white.opacity(0.78))
-                        }
-                        Spacer()
-                        HStack(spacing: 6) {
-                            ForEach(SourceFilter.allCases) { f in
-                                TwinChip(
-                                    title: f.rawValue,
-                                    selected: sourceFilter == f,
-                                    accent: f == .youtube ? TwinTheme.youtube : TwinTheme.bilibili
-                                ) {
-                                    sourceFilter = f
-                                }
-                            }
-                        }
-                        Button {
-                            if bilibiliOn { biliMusic.requestData(refresh: true) }
-                            if youtubeOn { ytMusic.requestData(refresh: true) }
-                        } label: {
-                            Image(systemName: "arrow.clockwise")
-                                .font(TwinFont.body)
-                                .foregroundStyle(.white)
-                                .frame(width: 32, height: 32)
-                        }
-                        .buttonStyle(.twinPress)
-                        .twinSpecularGlass(in: Circle(), accent: heroAccent, onMedia: true)
-                        .help("刷新音乐推荐")
-                    }
-                    .padding(TwinSpacing.l)
+                musicHeader
+                if showYouTube && !account.dataAvailable && (!showBili || !searchQuery.isEmpty) {
+                    YouTubeAccessNotice(message: "连接 YouTube Data API 后可浏览和搜索音乐视频。", path: "music")
                 }
-                .clipShape(bannerShape)
-                .twinSpecularGlass(in: bannerShape, accent: heroAccent, onMedia: true)
-                .twinShadow(.card)
-
-                if searching {
-                    ProgressView("正在双平台检索歌曲…")
-                        .frame(maxWidth: .infinity)
+                if let issue {
+                    HStack {
+                        Label(issue, systemImage: "exclamationmark.circle").font(TwinFont.small)
+                        Spacer()
+                        Button("重试") { refreshMusic() }
+                    }.padding(TwinSpacing.m).twinSurface(radius: TwinRadius.card)
+                }
+                if combinedItems.isEmpty && loading {
+                    ProgressView("正在加载音乐列表…").frame(maxWidth: .infinity).padding(.vertical, TwinSpacing.xl)
+                } else if combinedItems.isEmpty && issue == nil && (showBili || account.dataAvailable) {
+                    TwinEmptyState(systemImage: "music.note", message: searchQuery.isEmpty ? "暂无可用的音乐视频" : "没有匹配的音乐视频，请换个关键词。")
                         .padding(.vertical, TwinSpacing.xl)
-                } else if combinedItems.isEmpty {
-                    TwinSkeletonGrid()
                 } else {
                     LazyVGrid(columns: columns, alignment: .leading, spacing: TwinSpacing.grid) {
-                        ForEach(combinedItems) { item in
-                            musicCard(item)
-                        }
+                        ForEach(combinedItems) { item in musicCard(item) }
                     }
                 }
             }
@@ -254,7 +256,7 @@ struct MusicTabView: View {
         }
         .buttonStyle(.twinCard)
         .contextMenu {
-            Button("在音乐模式中播放", systemImage: "music.note") { onPlayMusic(item) }
+            Button(isYT ? "播放 YouTube 视频" : "在音乐模式中播放", systemImage: isYT ? "play.rectangle" : "music.note") { onPlayMusic(item) }
             if let q = PlayQueueItem(card: item) {
                 Button("加入音乐队列", systemImage: "text.badge.plus") {
                     queue.append(q)
@@ -276,7 +278,7 @@ struct MusicTabView: View {
                         .font(TwinFont.sectionTitle)
                     Spacer()
                     if !queue.items.isEmpty {
-                        Button("清空队列", role: .destructive) { queue.clear() }
+                        Button("清空队列", role: .destructive) { confirmClear = true }
                             .controlSize(.small)
                     }
                 }
@@ -289,7 +291,7 @@ struct MusicTabView: View {
                 } else {
                     ForEach(queue.items) { item in
                         HStack(spacing: TwinSpacing.m) {
-                            RemoteImage(url: item.cover, width: 140)
+                            RemoteImage(url: queue.isEnabled(item) ? item.cover : nil, width: 140)
                                 .frame(width: 84, height: 48)
                                 .clipShape(RoundedRectangle(cornerRadius: TwinRadius.small, style: .continuous))
                             VStack(alignment: .leading, spacing: 2) {
@@ -307,6 +309,8 @@ struct MusicTabView: View {
                                     .twinCapsule(.tinted(item.isYouTube ? TwinTheme.youtube : TwinTheme.bilibili))
                             }
                             .buttonStyle(.twinPress)
+                            .twinIconLabel(queue.isEnabled(item) ? "播放" : "平台已关闭")
+                            .disabled(!queue.isEnabled(item))
                             Button {
                                 queue.remove(id: item.id)
                             } label: {
@@ -316,6 +320,7 @@ struct MusicTabView: View {
                                     .frame(width: 26, height: 26)
                             }
                             .buttonStyle(.plain)
+                            .twinIconLabel("从清单移除")
                         }
                         .padding(TwinSpacing.sPlus)
                         .twinSurface(radius: TwinRadius.card, border: false)
@@ -340,17 +345,15 @@ struct MusicTabView: View {
                         .disabled(searchingLyrics || lyricsQuery.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
                 if searchingLyrics {
-                    ProgressView("正在搜索 LRCLIB 歌词库…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ProgressView("正在搜索歌词…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if lyricsHits.isEmpty {
-                    TwinEmptyState(systemImage: "quote.bubble", message: "输入歌名检索开源 LRCLIB 同步与双语歌词")
+                    TwinEmptyState(systemImage: "quote.bubble", message: searchedLyrics ? "暂未找到歌词，请检查网络或更换关键词。" : "输入歌名或歌手，检索同步歌词。")
                 } else {
                     ScrollView {
                         VStack(spacing: TwinSpacing.s) {
                             ForEach(lyricsHits) { hit in
                                 Button {
-                                    Task {
-                                        selectedLyricsDoc = await LyricsService.resolveLyrics(for: hit)
-                                    }
+                                    previewLyrics(hit)
                                 } label: {
                                     HStack {
                                         VStack(alignment: .leading, spacing: 2) {
@@ -372,7 +375,7 @@ struct MusicTabView: View {
                     }
                 }
             }
-            .frame(width: 340)
+            .frame(minWidth: 245, idealWidth: 312, maxWidth: 340)
 
             let previewShape = RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous)
             let hasLyricsDoc = selectedLyricsDoc.map { !$0.isEmpty } ?? false
@@ -391,7 +394,9 @@ struct MusicTabView: View {
                 }
 
                 VStack(alignment: .leading, spacing: TwinSpacing.m) {
-                    if let doc = selectedLyricsDoc, !doc.isEmpty {
+                    if loadingPreview {
+                        ProgressView("正在加载歌词…")
+                    } else if let doc = selectedLyricsDoc, !doc.isEmpty {
                         HStack {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(doc.title.isEmpty ? "歌词预览" : doc.title)
@@ -456,7 +461,7 @@ struct MusicTabView: View {
                             )
                         )
                     } else {
-                        TwinEmptyState(systemImage: "music.quarternote.3", message: "在左侧选择一首歌曲预览同步歌词")
+                        TwinEmptyState(systemImage: "music.quarternote.3", message: selectedLyricsDoc == nil ? "选择左侧的歌曲预览歌词" : "这条结果没有可显示的歌词，请选择其他来源。")
                     }
                 }
                 .padding(TwinSpacing.l)
@@ -469,34 +474,93 @@ struct MusicTabView: View {
         .padding(.vertical, TwinSpacing.m)
     }
 
+    private func clearSearch() {
+        musicTask?.cancel()
+        musicTask = nil
+        searching = false
+        searchIssue = nil
+        searchResults = []
+        searchQuery = ""
+    }
+
+    private func refreshMusic() {
+        if !searchQuery.isEmpty {
+            performMusicSearch()
+        } else {
+            if showBili { biliMusic.requestData(refresh: true) }
+            if showYouTube && account.dataAvailable { ytMusic.requestData(refresh: true) }
+        }
+    }
+
     private func performMusicSearch() {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        clearSearch()
         guard !q.isEmpty else { return }
+        searchQuery = q
+        let bili = showBili
+        let yt = showYouTube && account.dataAvailable
+        guard bili || yt else { return }
         searching = true
-        Task {
-            var collected: [VideoCardItem] = []
-            if bilibiliOn {
-                if let res = try? await BiliAPI.search(keyword: q + " 音乐", type: "video", page: 1) {
+        musicTask = Task {
+            var collected = [VideoCardItem]()
+            var problems = [String]()
+            if bili {
+                do {
+                    let res = try await BiliAPI.search(keyword: q + " 音乐", type: "video", page: 1)
                     collected += res.result.prefix(12).enumerated().map { VideoCardItem(search: $0.element, index: $0.offset) }
+                } catch {
+                    if !error.isCancellation { problems.append("哔哩哔哩暂时不可用") }
                 }
             }
-            if youtubeOn {
-                if let res = try? await YouTubeAPI.search(q + " music") {
+            guard !Task.isCancelled else { return }
+            if yt {
+                do {
+                    let res = try await YouTubeAPI.search(q + " music")
                     collected += res.videos.filter { !$0.isLive }.prefix(12).map { VideoCardItem(youtube: $0) }
+                } catch {
+                    if !error.isCancellation { problems.append(error.twinUserMessage) }
                 }
             }
+            guard !Task.isCancelled, searchQuery == q else { return }
             searchResults = collected
+            searchIssue = problems.isEmpty ? nil : problems.joined(separator: " · ")
             searching = false
         }
     }
 
+    private func resetLyrics() {
+        lyricsTask?.cancel()
+        previewTask?.cancel()
+        searchingLyrics = false
+        loadingPreview = false
+        searchedLyrics = false
+        lyricsHits = []
+        selectedLyricsDoc = nil
+    }
+
     private func performLyricsSearch() {
         let q = lyricsQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        resetLyrics()
         guard !q.isEmpty else { return }
         searchingLyrics = true
-        Task {
-            lyricsHits = await LyricsService.searchOnline(query: q)
+        lyricsTask = Task {
+            let matches = await LyricsService.searchOnline(query: q)
+            guard !Task.isCancelled else { return }
+            lyricsHits = matches
             searchingLyrics = false
+            searchedLyrics = true
+        }
+    }
+
+    private func previewLyrics(_ hit: LRCSearchHit) {
+        previewTask?.cancel()
+        selectedLyricsDoc = nil
+        loadingPreview = true
+        previewTask = Task {
+            let doc = await LyricsService.resolveLyrics(for: hit)
+            guard !Task.isCancelled else { return }
+            selectedLyricsDoc = doc
+            loadingPreview = false
         }
     }
 }

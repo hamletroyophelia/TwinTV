@@ -37,10 +37,7 @@ struct OpenIcon: View {
         defer { if cache[name] == nil { missing.insert(name) } }
         let candidates = [
             Bundle.main.resourceURL?.appendingPathComponent("icons/\(name).svg"),
-            // 开发时直接从仓库读取。
-            URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
-                .deletingLastPathComponent().deletingLastPathComponent()
-                .appendingPathComponent("Support/Icons/\(name).svg"),
+            ResourcePaths.development?.appendingPathComponent("Icons/\(name).svg"),
         ].compactMap { $0 }
         for url in candidates {
             if let image = NSImage(contentsOf: url) {

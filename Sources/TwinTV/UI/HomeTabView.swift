@@ -18,7 +18,7 @@ struct HomeTabView: View {
         }
     }
 
-    @State private var tab: Tab = .recommend
+    @Binding var tab: Tab
     // 各标签的数据在首页存活期间保留，切换标签不重新请求（与 wiliwili 一致）。
     @State private var recommends = FeedPresenter.homeRecommends()
     @State private var hotsAll = FeedPresenter.hotsAll()
@@ -69,7 +69,9 @@ struct HomeTabView: View {
                 if tab == .recommend { RecommendTunerButton(platform: .bilibili).transition(.opacity.combined(with: .scale(scale: 0.9))) }
                 Button(action: onSearch) { SearchBox() }
                     .buttonStyle(.twinPress)
-                    .frame(width: 280)
+                    .frame(minWidth: 100, idealWidth: 230, maxWidth: 284)
+                    .accessibilityLabel("搜索视频")
+                    .help("搜索视频（⌘F）")
                     // ⌘F 由菜单栏“前往 › 搜索”统一提供。
             }
             .animation(TwinMotion.quick, value: tab)
@@ -85,7 +87,7 @@ struct PageHeader<Leading: View, Trailing: View>: View {
     var body: some View {
         HStack(spacing: TwinSpacing.m) {
             leading
-            Spacer(minLength: 16)
+            Spacer(minLength: 2)
             trailing
         }
         // 顶栏里的玻璃（标签栏、搜索框、按钮）共用一个玻璃容器：一次采样，靠近时边缘相融。
@@ -289,7 +291,10 @@ struct SearchBox: View {
     var body: some View {
         HStack(spacing: TwinSpacing.s) {
             Image(systemName: "magnifyingglass").font(.system(size: TwinFont.Size.small, weight: .semibold))
-            Text(tr("wiliwili/home/common/search")).font(TwinFont.body)
+            ViewThatFits(in: .horizontal) {
+                Text(tr("wiliwili/home/common/search")).fixedSize()
+                Text("搜索").fixedSize()
+            }.font(TwinFont.body).lineLimit(1)
             Spacer()
             Text("⌘F").font(TwinFont.caption).foregroundStyle(.tertiary)
         }
@@ -298,18 +303,5 @@ struct SearchBox: View {
         .frame(height: 36)
         .contentShape(Capsule())
         .twinGlass(in: Capsule(), interactive: true)
-    }
-}
-
-/// 尚未移植的页面。
-struct ComingSoonView: View {
-    let title: String
-
-    var body: some View {
-        VStack(spacing: TwinSpacing.s) {
-            Text(title).font(.title3.weight(.semibold))
-            Text("正在从 wiliwili 移植").foregroundStyle(TwinTheme.fontGrey)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

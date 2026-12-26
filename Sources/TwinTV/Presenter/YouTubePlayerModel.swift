@@ -162,9 +162,18 @@ final class YouTubePlayerModel {
         }
     }
 
-    /// 乐观更新点赞状态；返回向用户展示的提示文案（失败时自动回滚）。
+    /// 右键菜单和频道页也能修改本机列表，播放页需要反映这些变更。
+    func syncLocalLists(_ library: YouTubeLibrary) {
+        if !likingInFlight { isLiked = library.contains(videoID, in: .star) }
+        if !subscribingInFlight, let channel = info?.channelID {
+            isSubscribed = library.contains(channel, in: .channels)
+        }
+    }
+
+    /// 乐观更新本机收藏状态；返回向用户展示的提示文案（失败时自动回滚）。
     func toggleLike() async -> (message: String, isError: Bool)? {
         guard !likingInFlight, !videoID.isEmpty else { return nil }
+        let scope = YouTubeAccount.shared.scope
         let next = !isLiked
         let gen = generation
         let id = videoID
@@ -173,9 +182,9 @@ final class YouTubePlayerModel {
         defer { likingInFlight = false }
         do {
             try await service.setLike(id, next)
-            InterestStore.shared.markInteraction(.youtube, id: id, liked: next)
-            guard generation == gen else { return nil }
-            return (next ? "已点赞" : "已取消点赞", false)
+            guard generation == gen, YouTubeAccount.shared.scope == scope else { return nil }
+            InterestStore.shared.markInteraction(.youtube, id: id, liked: next, scope: scope)
+            return (next ? "已加入本机收藏" : "已移出本机收藏", false)
         } catch {
             if generation == gen { isLiked = !next }
             guard !error.isCancellation else { return nil }
@@ -194,7 +203,7 @@ final class YouTubePlayerModel {
         do {
             try await service.setSubscribed(channelID, next)
             guard generation == gen else { return nil }
-            return (next ? "已订阅频道" : "已取消订阅", false)
+            return (next ? "已在本机关注频道" : "已取消本机关注", false)
         } catch {
             if generation == gen { isSubscribed = !next }
             guard !error.isCancellation else { return nil }

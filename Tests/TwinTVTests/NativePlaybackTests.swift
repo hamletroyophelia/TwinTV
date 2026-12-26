@@ -1,8 +1,47 @@
 import AVFoundation
+import AppKit
+import Observation
+import os
 import Testing
 @testable import TwinTV
 
 @Suite struct NativePlaybackTests {
+    @Test @MainActor func 点播有直播偏移时仍能调速且暂停长按不会起播() {
+        let defaults = UserDefaults.standard
+        let old = defaults.object(forKey: PlayerPreferences.savedRateKey)
+        defer { defaults.set(old, forKey: PlayerPreferences.savedRateKey) }
+        let item = AVPlayerItem(asset: AVMutableComposition())
+        item.configuredTimeOffsetFromLive = CMTime(seconds: 18, preferredTimescale: 600)
+        let player = AVPlayer(playerItem: item)
+        let controls = PlaybackControlsModel()
+        controls.attach(player)
+        defer { controls.detach() }
+        #expect(!controls.isLivePlayback)
+        controls.setRate(1.25)
+        #expect(player.defaultRate == 1.25)
+        controls.beginHoldSpeed()
+        #expect(!controls.holdSpeeding && player.rate == 0)
+        controls.attach(player, live: true)
+        #expect(controls.isLivePlayback)
+        controls.setRate(2)
+        #expect(player.defaultRate == 1)
+        #expect(PlayerPreferences.savedRate == 1.25)
+        controls.attach(player)
+        #expect(!controls.isLivePlayback && player.defaultRate == 1.25)
+    }
+
+    @Test @MainActor func 跳转步长与按钮图标一致() {
+        for step in PlayerPreferences.seekSteps {
+            #expect(PlayerPreferences.validSeekStep(step) == step)
+            for name in ["gobackward", "goforward"] {
+                #expect(NSImage(systemSymbolName: "\(name).\(Int(step))", accessibilityDescription: nil) != nil)
+            }
+        }
+        for invalid in [0, -1, 999, Double.nan, .infinity] {
+            #expect(PlayerPreferences.validSeekStep(invalid) == 10)
+        }
+    }
+
     @Test func 拖动中的小幅移动不重复跳转() {
         var gate = NativeScrubGate()
         let first = gate.allow(seconds: 10, precise: false)
@@ -85,5 +124,45 @@ import Testing
         driver.reset()
         #expect(driver.complete(token: 0) == .ignored)
         #expect(ran == [5])
+    }
+
+    @Test @MainActor func 重复写入相同控制状态不触发SwiftUI观察失效() {
+        let model = PlaybackControlsModel()
+        model.setFullScreen(true)
+        model.setPictureInPicture(active: true, available: true)
+        model.setRate(1.5)
+
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = model.fullScreenActive
+            _ = model.pictureInPictureActive
+            _ = model.pictureInPictureAvailable
+            _ = model.playbackRate
+        } onChange: {
+            invalidations.withLock { $0 += 1 }
+        }
+        // 写入相同值不应触发任何观察失效。
+        model.setFullScreen(true)
+        model.setPictureInPicture(active: true, available: true)
+        model.setRate(1.5)
+        #expect(invalidations.withLock { $0 } == 0)
+
+        // 真正变化时才触发一次。
+        model.setFullScreen(false)
+        #expect(invalidations.withLock { $0 } == 1)
+    }
+
+    @Test @MainActor func detach清理通知并复位播放态() {
+        let model = PlaybackControlsModel()
+        let player = AVPlayer()
+        model.attach(player)
+        model.showNotice("测试提示")
+        #expect(model.notice == "测试提示")
+        model.detach()
+        #expect(!model.isAttached)
+        #expect(!model.isPlaying)
+        #expect(model.notice == nil)
+        #expect(model.currentTime == 0)
+        #expect(model.duration == 0)
     }
 }

@@ -1,145 +1,240 @@
-import CryptoKit
 import Foundation
 import Observation
-import SwiftUI
-import WebKit
 
-/// YouTube 账号：用户在应用内的网页窗口里自己登录 Google，应用取出 youtube.com 的会话 Cookie，
-/// 只存钥匙串；之后的接口请求带上这些 Cookie 与网页版相同的 `SAPISIDHASH` 授权头。
-/// 密码只在 Google 的页面里输入，应用不读取。
-@MainActor
-@Observable
+/// Google OAuth and optional public Data API key are separate from the embedded player.
+/// TwinTV never reads browser sessions. The player owns its own nonpersistent WebKit store.
+@MainActor @Observable
 final class YouTubeAccount {
+    typealias Grant = YouTubeOAuth.Grant
     static let shared = YouTubeAccount()
-    private static let keychainAccount = "youtube-cookies"
-
-    private(set) var isLoggedIn = false
+    static let grantAccount = "youtube.oauth.readonly"
+    static let keyAccount = "youtube.data-api"
+    private static let pendingRemoval = "youtube.pendingCredentialRemoval"
+    private static let keyConfigured = "youtube.hasDataKey"
+    private static let accountConfigured = "youtube.hasOAuth"
     private(set) var sessionVersion = 0
-    /// 带着 Cookie 请求，YouTube 却按未登录回应（logged_in=0）：浏览器里的会话已轮换或退出，需要重新导入。
     private(set) var sessionExpired = false
-    private var cookies: [String: String] = [:]
+    private(set) var working = false
+    private(set) var notice: String?
+    private(set) var needsRemoval: Bool
+    private(set) var restoring = false
+    private(set) var hasAPIKey = false
+    private(set) var channelID: String? {
+        didSet {
+            if self === Self.shared { RecommendationIdentities.shared.select(scope, for: .youtube) }
+        }
+    }
+    var isLoggedIn: Bool { channelID != nil && !sessionExpired }
+    var scope: String { channelID.map { "yt-\($0)" } ?? "yt-guest" }
+    var dataAvailable: Bool { isLoggedIn || hasAPIKey }
 
-    private init() {
-        if let saved = Keychain.loadCookies(account: Self.keychainAccount), saved["SAPISID"] != nil {
-            cookies = saved
-            isLoggedIn = true
+    @ObservationIgnored private let store: CredentialStore
+    @ObservationIgnored private let defaults: UserDefaults
+    @ObservationIgnored private let refreshGrant: @Sendable (Grant) async throws -> Grant
+    @ObservationIgnored private let revokeGrant: @Sendable (Grant) async throws -> Void
+    @ObservationIgnored private var grant: Grant?
+    @ObservationIgnored private var apiKey: String?
+    @ObservationIgnored private var refreshTask: Task<Grant, Error>?
+    private var loginTask: Task<Void, Never>?
+    @ObservationIgnored private var generation = 0
+
+    init(store: CredentialStore = .shared, defaults: UserDefaults = .standard,
+         refresh: @escaping @Sendable (Grant) async throws -> Grant = YouTubeOAuth.refresh,
+         revoke: @escaping @Sendable (Grant) async throws -> Void = YouTubeOAuth.revoke) {
+        refreshGrant = refresh
+        revokeGrant = revoke
+        self.store = store
+        self.defaults = defaults
+        needsRemoval = defaults.bool(forKey: Self.pendingRemoval)
+    }
+
+    func restore() async {
+        guard !working, !restoring, !isLoggedIn else { return }
+        let id = generation
+        YouTubeLibrary.trimDisplayCache(defaults: defaults)
+        restoring = true
+        defer { restoring = false }
+        notice = nil
+        do {
+            if defaults.bool(forKey: Self.keyConfigured) {
+                let key = try await store.read(String.self, account: Self.keyAccount)
+                guard id == generation else { return }
+                apiKey = key
+                hasAPIKey = key != nil
+            }
+            if needsRemoval {
+                notice = "已在本机断开连接。钥匙串里的授权信息仍待移除。"
+            } else if defaults.bool(forKey: Self.accountConfigured) {
+                let saved = try await store.read(Grant.self, account: Self.grantAccount)
+                guard id == generation else { return }
+                grant = saved
+                if let saved, saved.expires.timeIntervalSinceNow <= 90 {
+                    // Validate expired grants before revealing an account's library.
+                    _ = try await access()
+                    guard id == generation else { return }
+                }
+                channelID = grant?.channelID
+            }
+            if hasAPIKey || channelID != nil { sessionVersion += 1 }
+        } catch {
+            if id == generation {
+                grant = nil
+                if hasAPIKey { sessionVersion += 1 }
+                notice = Self.describe(error)
+            }
         }
     }
 
-    /// 网页登录完成后调用：保存 Cookie。
-    func didLogin(_ newCookies: [String: String]) {
-        cookies = newCookies
-        Keychain.saveCookies(newCookies, account: Self.keychainAccount)
-        isLoggedIn = newCookies["SAPISID"] != nil
-        sessionExpired = false
-        sessionVersion += 1
+    func configureAPIKey(_ input: String) async {
+        guard !working, !restoring else { return }
+        let key = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard key.isEmpty || ((16...256).contains(key.utf8.count) && key.allSatisfy({
+            $0.isASCII && ($0.isLetter || $0.isNumber || "-_".contains($0))
+        })) else { notice = "请检查 API 密钥是否完整。"; return }
+        working = true
+        defer { working = false }
+        do {
+            if key.isEmpty {
+                try await store.remove(account: Self.keyAccount)
+            } else {
+                try await store.save(key, account: Self.keyAccount)
+            }
+            apiKey = key.isEmpty ? nil : key
+            hasAPIKey = !key.isEmpty
+            defaults.set(hasAPIKey, forKey: Self.keyConfigured)
+            sessionVersion += 1
+            notice = key.isEmpty ? "已移除公开数据密钥。" : "密钥已存入钥匙串。下次搜索会使用 YouTube Data API。"
+        } catch { notice = Self.describe(error) }
     }
 
-    func markExpired() {
-        guard isLoggedIn, !sessionExpired else { return }
-        sessionExpired = true
-    }
-
-    /// YouTube 在响应里轮换的 Cookie（例如 __Secure-1PSIDTS）：只更新已有的那几个，保持会话不过期。
-    func rotate(_ updated: [String: String]) {
-        guard isLoggedIn else { return }
-        var changed = false
-        for (name, value) in updated where cookies[name] != nil && cookies[name] != value && !value.isEmpty {
-            cookies[name] = value
-            changed = true
+    func connect(file: URL) {
+        guard !working, !restoring, !needsRemoval, !isLoggedIn else { return }
+        let scoped = file.startAccessingSecurityScopedResource()
+        defer { if scoped { file.stopAccessingSecurityScopedResource() } }
+        guard file.isFileURL, let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size <= 64 * 1024, let data = try? Data(contentsOf: file),
+              let client = try? YouTubeOAuth.Client.parse(data) else {
+            notice = YouTubeOAuth.Failure.invalidConfiguration.localizedDescription
+            return
         }
-        if changed { Keychain.saveCookies(cookies, account: Self.keychainAccount) }
+        generation += 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        let id = generation
+        working = true
+        notice = nil
+        loginTask = Task {
+            defer {
+                if id == generation { working = false; loginTask = nil }
+            }
+            do {
+                let result = try await GoogleAuthorizationSession(client: client).signIn()
+                try Task.checkCancellation()
+                guard id == generation else { return }
+                try await store.save(result, account: Self.grantAccount)
+                guard id == generation else { return }
+                grant = result
+                channelID = result.channelID
+                sessionExpired = false
+                needsRemoval = false
+                defaults.set(true, forKey: Self.accountConfigured)
+                defaults.removeObject(forKey: Self.pendingRemoval)
+                sessionVersion += 1
+                await YouTubeAPI.invalidateChannelInfoCache()
+            } catch {
+                if id == generation { notice = Self.describe(error) }
+            }
+        }
+    }
+
+    var waitingForBrowser: Bool { loginTask != nil }
+    func cancel() { loginTask?.cancel() }
+    func showNotice(_ message: String) { notice = message }
+
+    /// No refresh request is shared across a sign-out or an account switch.
+    func access() async throws -> YouTubeDataClient.Access? {
+        if let grant, !sessionExpired {
+            if grant.expires.timeIntervalSinceNow > 90 { return .oauth(grant.access) }
+            let id = generation
+            if let refreshTask {
+                let result = try await refreshTask.value
+                guard generation == id else { throw CancellationError() }
+                return .oauth(result.access)
+            }
+            // All waiters share the result of the keychain write too. A denied update
+            // must not give one caller a token while another falls back to guest.
+            let task = Task { [weak self, refreshGrant] in
+                let renewed = try await refreshGrant(grant)
+                try Task.checkCancellation()
+                guard let self, id == self.generation else { throw CancellationError() }
+                try await self.store.save(renewed, account: Self.grantAccount)
+                guard id == self.generation else { throw CancellationError() }
+                self.grant = renewed
+                return renewed
+            }
+            refreshTask = task
+            defer { if id == generation { refreshTask = nil } }
+            do {
+                let renewed = try await task.value
+                guard id == generation else { throw CancellationError() }
+                return .oauth(renewed.access)
+            } catch YouTubeOAuth.Failure.expired {
+                if id == generation { await markExpired(access: grant.access) }
+                throw YouTubeOAuth.Failure.expired
+            }
+        }
+        return apiKey.map { .key($0) }
+    }
+
+    func markExpired(access: String) async {
+        guard grant?.access == access, !sessionExpired else { return }
+        await disconnect(expired: true)
     }
 
     func logout() async {
-        Keychain.deleteCookies(account: Self.keychainAccount)
-        cookies = [:]
-        isLoggedIn = false
-        sessionExpired = false
+        guard !working, !restoring else { return }
+        await disconnect(expired: false)
+    }
+
+    private func disconnect(expired: Bool) async {
+        generation += 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        let old = grant
+        working = true
+        defer { working = false }
+        if let old {
+            // Keep the user's own lists and positions. Discard display data retrieved with this grant.
+            let library = YouTubeLibrary(defaults: defaults, scope: "yt-" + old.channelID)
+            library.clearLabels()
+            if self === Self.shared {
+                InterestStore.shared.clear(.youtube, scope: library.scope)
+                RecFeedback.shared.clear(.youtube, scope: library.scope)
+            }
+        }
+        grant = nil
+        channelID = nil
+        sessionExpired = expired
         sessionVersion += 1
-        // 同时清掉网页里的登录状态，否则嵌入式播放器与登录窗口仍是登录的。
-        let store = WKWebsiteDataStore.default()
-        let records = await store.dataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes())
-        let google = records.filter { $0.displayName.contains("youtube") || $0.displayName.contains("google") }
-        await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), for: google)
-    }
-
-    /// Cookie 头与 `SAPISIDHASH <时间戳>_<sha1(时间戳 SAPISID origin)>`；未登录返回 nil。
-    func authorization() -> (cookie: String, header: String)? {
-        guard isLoggedIn, let sapisid = cookies["SAPISID"] ?? cookies["__Secure-3PAPISID"] else { return nil }
-        let ts = Int(Date().timeIntervalSince1970)
-        func hash(_ secret: String) -> String {
-            Insecure.SHA1.hash(data: Data("\(ts) \(secret) https://www.youtube.com".utf8)).map { String(format: "%02x", $0) }.joined()
+        notice = expired ? YouTubeOAuth.Failure.expired.localizedDescription : nil
+        needsRemoval = true
+        defaults.set(true, forKey: Self.pendingRemoval)
+        defaults.removeObject(forKey: Self.accountConfigured)
+        await YouTubeAPI.invalidateChannelInfoCache()
+        do {
+            try await store.remove(account: Self.grantAccount)
+            defaults.removeObject(forKey: Self.pendingRemoval)
+            needsRemoval = false
+        } catch { notice = "已在本机断开连接。请允许访问后重试移除钥匙串里的授权信息。" }
+        if let old, !expired {
+            do { try await revokeGrant(old) }
+            catch { notice = "已在本机断开连接。未能确认远端撤销，请在 Google 账号中管理访问权限。" }
         }
-        // 与网页版一致：SAPISIDHASH，再附上 1P / 3P 版本（较新的会话会校验）。
-        var parts = ["SAPISIDHASH \(ts)_\(hash(sapisid))"]
-        if let p1 = cookies["__Secure-1PAPISID"] { parts.append("SAPISID1PHASH \(ts)_\(hash(p1))") }
-        if let p3 = cookies["__Secure-3PAPISID"] { parts.append("SAPISID3PHASH \(ts)_\(hash(p3))") }
-        let cookie = cookies.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
-        return (cookie, parts.joined(separator: " "))
-    }
-}
-
-/// Google 登录窗口（WKWebView）。登录成功（出现 SAPISID Cookie）后自动关闭。
-struct YouTubeLoginView: View {
-    @Environment(\.dismiss) private var dismiss
-    @State private var status = "请在下方登录 Google 账号"
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(status).font(TwinFont.body).foregroundStyle(.secondary)
-                Spacer()
-                Button("取消") { dismiss() }
-            }
-            .padding(12)
-            LoginWebView { cookies in
-                YouTubeAccount.shared.didLogin(cookies)
-                status = "登录成功"
-                dismiss()
-            }
-        }
-        .frame(width: 520, height: 680)
-    }
-}
-
-private struct LoginWebView: NSViewRepresentable {
-    let onLogin: @MainActor ([String: String]) -> Void
-
-    func makeCoordinator() -> Coordinator { Coordinator(onLogin: onLogin) }
-
-    func makeNSView(context: Context) -> WKWebView {
-        let web = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
-        web.navigationDelegate = context.coordinator
-        let url = URL(
-            string: "https://accounts.google.com/ServiceLogin?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F")!
-        web.load(URLRequest(url: url))
-        return web
     }
 
-    func updateNSView(_ nsView: WKWebView, context: Context) {}
-
-    @MainActor
-    final class Coordinator: NSObject, WKNavigationDelegate {
-        let onLogin: @MainActor ([String: String]) -> Void
-        private var done = false
-
-        init(onLogin: @escaping @MainActor ([String: String]) -> Void) { self.onLogin = onLogin }
-
-        /// 每次页面加载完检查 youtube.com 的 Cookie 里是否已有 SAPISID（登录完成的标志）。
-        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            guard !done else { return }
-            webView.configuration.websiteDataStore.httpCookieStore.getAllCookies { cookies in
-                let yt = cookies.filter { $0.domain.hasSuffix("youtube.com") }
-                guard yt.contains(where: { $0.name == "SAPISID" }) else { return }
-                var dict: [String: String] = [:]
-                for c in yt { dict[c.name] = c.value }
-                Task { @MainActor in
-                    guard !self.done else { return }
-                    self.done = true
-                    self.onLogin(dict)
-                }
-            }
-        }
+    static func describe(_ error: Error) -> String {
+        if error.isCancellation { return YouTubeOAuth.Failure.cancelled.localizedDescription }
+        if error is CredentialStore.Failure || error is YouTubeOAuth.Failure { return error.localizedDescription }
+        return "连接 YouTube 失败，请检查网络和接口配置后重试。"
     }
 }

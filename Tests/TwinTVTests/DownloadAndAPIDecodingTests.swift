@@ -103,6 +103,124 @@ struct DownloadAndAPIDecodingTests {
         #expect(!FileManager.default.fileExists(atPath: partFile.path))
     }
 
+    @Test("重名文件和超长标题不覆盖既有内容，按分 P 和剧集定位")
+    func safeDestinationAndPlaybackRoute() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let temp = dir.appendingPathComponent("download.part")
+        let item = DownloadItem(id: "BV111-3", bvid: "BV111", cid: 3, title: "../\n" + String(repeating: "远行", count: 100))
+        try Data("old".utf8).write(to: temp)
+        let first = try DownloadManager.commit(temp, for: item, in: dir)
+        try Data("new".utf8).write(to: temp)
+        let second = try DownloadManager.commit(temp, for: item, in: dir)
+        #expect(first.deletingLastPathComponent().path == dir.path && first.lastPathComponent.utf8.count < 255)
+        #expect(first != second && second.lastPathComponent.hasSuffix(" 2.mp4"))
+        #expect(try Data(contentsOf: first) == Data("old".utf8))
+        #expect(try Data(contentsOf: second) == Data("new".utf8))
+        #expect(item.playbackCard.target == .video(bvid: "BV111") && item.playbackCard.downloadCID == 3)
+        let ep = DownloadItem(id: "ep14-6", bvid: "", cid: 6, title: "Title", epID: 14, seasonID: 9)
+        #expect(ep.playbackCard.target == .season(id: 9, epID: 14) && ep.playbackCard.downloadCID == 6)
+    }
+
+    @Test("暂停后立即继续，旧任务的迟到进度和合并状态不影响新任务")
+    @MainActor
+    func rapidResumeSerializesAccess() async throws {
+        actor Session {
+            var run = 0
+            var running = 0
+            var peak = 0
+            func start() -> Int {
+                run += 1
+                running += 1
+                peak = max(peak, running)
+                return run
+            }
+            func end() { running -= 1 }
+        }
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let counter = Session()
+        let target = dir.appendingPathComponent("output.mp4")
+        let db = dir.appendingPathComponent("db.json")
+        let partial = dir.appendingPathComponent("partial")
+        let manager = DownloadManager(storeURL: db, partialDirectory: partial) { _, progress, stage in
+            let run = await counter.start()
+            if run == 1 {
+                progress(1, 6)
+                try? await Task.sleep(for: .seconds(3))
+                progress(1024, 4096)
+                stage("合并中")
+                await counter.end()
+                throw CancellationError()
+            }
+            try Data("sample".utf8).write(to: target)
+            await counter.end()
+            return .init(file: target, quality: "720P", bytes: 6)
+        }
+        manager.enqueue(bvid: "BV123", cid: 87, title: "Sample")
+        await waitUntil { manager.item(cid: 87)?.received == 1 }
+        manager.pause("BV123-87")
+        #expect(manager.item(cid: 87)?.state == .paused)
+        manager.resume("BV123-87")
+        await waitUntil { manager.item(cid: 87)?.state == .done }
+        #expect(await counter.peak == 1)
+        #expect(manager.item(cid: 87)?.received == 6 && manager.item(cid: 87)?.qualityName == "720P")
+        manager.flush()
+        let restored = DownloadManager(storeURL: db, partialDirectory: partial)
+        #expect(restored.localFile(cid: 87)?.url == target)
+        #expect(!restored.remove("BV123-87", deleteFile: true))
+        #expect(FileManager.default.fileExists(atPath: target.path))
+        try FileManager.default.removeItem(at: target)
+        restored.checkFiles()
+        #expect(restored.item(cid: 87)?.state == .failed)
+        restored.flush()
+    }
+
+    @Test("下载清单损坏时保留可恢复的分片与无关文件")
+    @MainActor
+    func corruptedManifestDoesNotErasePartials() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = dir.appendingPathComponent("downloads.json")
+        let partial = dir.appendingPathComponent("partial")
+        try FileManager.default.createDirectory(at: partial, withIntermediateDirectories: true)
+        let stream = partial.appendingPathComponent("BV111-3-80-1-v.part")
+        let unrelated = partial.appendingPathComponent("keep.txt")
+        for f in [db, stream, unrelated] { try Data("partial".utf8).write(to: f) }
+        let manager = DownloadManager(storeURL: db, partialDirectory: partial)
+        #expect(manager.items.isEmpty && manager.storageError != nil)
+        for f in [stream, unrelated] { #expect(FileManager.default.fileExists(atPath: f.path)) }
+    }
+
+    @MainActor
+    @Test("离线分 P 与番剧列表只读取同一作品的有效文件，原序号和点选项保持一致")
+    func offlineSeriesDoesNotNeedOnlineMetadata() throws {
+        let dir = try tempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let db = dir.appendingPathComponent("downloads.json")
+        var entries: [DownloadItem] = []
+        for n in [9, 3, 7, 1, 2] {
+            let file = dir.appendingPathComponent("\(n).mp4")
+            if n != 1 { try Data("sample".utf8).write(to: file) }
+            let episode = n > 4
+            let cid = UInt64(n)
+            entries.append(.init(id: "\(episode ? "ep\(n)" : "BV1")-\(n)", bvid: "BV1", cid: cid,
+                                 title: "Sample", part: "Part \(n)", state: .done, filePath: file.path,
+                                 epID: episode ? cid : nil, seasonID: episode ? 12 : nil, sequence: n))
+        }
+        try AtomicJSONStore.save(entries, to: db)
+        let store = DownloadManager(storeURL: db, partialDirectory: dir.appendingPathComponent("work"))
+        let videos = store.localSeries(cid: 3)
+        let episodes = store.localSeries(cid: 9)
+        let video = VideoDetail(local: try #require(videos.last), series: videos)
+        let season = Season(local: try #require(episodes.last), series: episodes)
+        #expect(video.pages.map(\.page) == [2, 3])
+        #expect(video.pages.last?.cid == video.cid && video.cid == 3)
+        #expect(season.episodes.map(\.id) == [7, 9])
+        #expect(SeasonDetailModel.initialEpisode(in: season, epID: 9)?.cid == 9)
+        #expect(store.localSeries(cid: 1).isEmpty)
+    }
+
     @Test("Lenient 解码器兼容混合数字/字符串/布尔类型，LossyArray 跳过损坏元素")
     func lenientAndLossyArrayDecoding() throws {
         struct Sample: Decodable {

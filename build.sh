@@ -1,15 +1,18 @@
 #!/bin/sh
-# 构建 双台 TwinTV（build/TwinTV.app）：Release 编译，复制 wiliwili 的 i18n 文案与 SVG 图标，有正式证书时用正式证书签名。
-# 用法：./build.sh            产物在 build/TwinTV.app
-#       ./build.sh run        构建后直接打开
-#       ./build.sh dmg        构建后打包可分发的 build/TwinTV-<版本号>.dmg
+# TwinTV · macOS 15+ · Apple Silicon
+# ./build.sh               本机使用，延用已有签名
+# ./build.sh run           构建并启动本机应用
+# ./build.sh test          运行测试，可追加 --filter 等参数
+# ./build.sh dmg           独立输出临时签名应用、DMG 和 SHA256SUMS.txt
 set -eu
-
 cd "$(dirname "$0")"
-ROOT=$(pwd)
-# wiliwili 的 i18n 文案与 SVG 图标（GPL-3.0，见 Support/wiliwili/LICENSE）已复制进本仓库。
-WILIWILI_RES="$ROOT/Support/wiliwili"
-APP="$ROOT/build/TwinTV.app"
+ROOT=$(pwd -P)
+MODE=${1:-app}
+case "$MODE" in
+    app|run|test|dmg) ;;
+    *) echo "用法 ./build.sh [run|test|dmg]" >&2; exit 2 ;;
+esac
+export COPYFILE_DISABLE=1
 
 # Command Line Tools 的 swift 不会加载 SwiftUIMacros。@State 没展开时，
 # View 里的赋值会报 “self is immutable”，$ 绑定会报 “cannot find in scope”。
@@ -28,108 +31,136 @@ if [ ! -f "$PLATFORM_PLUGIN" ]; then
     done
     if [ -z "$SWIFTUI_MACROS" ]; then
         echo "找不到 SwiftUIMacros。当前 swift 来自 Command Line Tools，@State 无法展开。" >&2
-        echo "请安装 Xcode，或执行：sudo xcode-select -s /Applications/Xcode.app/Contents/Developer" >&2
+        echo "请安装完整 Xcode，或通过 DEVELOPER_DIR 指定 Xcode 的 Developer 目录。" >&2
         exit 1
     fi
-    echo "加载 SwiftUIMacros：$SWIFTUI_MACROS"
+    echo "已补充加载 SwiftUIMacros"
 fi
-# SwiftPM 默认把 LC_BUILD_VERSION 的 sdk 写成 Package.swift 的部署目标（15.0），
-# macOS 26+ 会据此启用 macOS 15 兼容模式，导致 SwiftUI `.glassEffect` 无法渲染原生液态玻璃。
-# 显式把活跃 SDK 版本传给链接器，同时保持最低系统版本 15.0。
-SDK_VER=$(xcrun --show-sdk-version 2>/dev/null || echo "")
-BUILD_FLAGS="-c release --arch arm64"
-if [ -n "$SDK_VER" ]; then
-    echo "链接 macOS SDK 版本：${SDK_VER}（minos 15.0）"
+
+if [ "$MODE" = test ]; then
+    shift
+    if [ -n "$SWIFTUI_MACROS" ]; then
+        set -- -Xswiftc -load-plugin-library -Xswiftc "$SWIFTUI_MACROS" "$@"
+    fi
+    exec swift test --jobs 2 --no-parallel "$@"
 fi
-if [ -n "$SWIFTUI_MACROS" ] && [ -n "$SDK_VER" ]; then
-    swift build $BUILD_FLAGS \
-        -Xswiftc -load-plugin-library -Xswiftc "$SWIFTUI_MACROS" \
-        -Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker "$SDK_VER"
-    BIN=$(swift build $BUILD_FLAGS --show-bin-path \
-        -Xswiftc -load-plugin-library -Xswiftc "$SWIFTUI_MACROS")/TwinTV
-elif [ -n "$SWIFTUI_MACROS" ]; then
-    swift build $BUILD_FLAGS \
-        -Xswiftc -load-plugin-library -Xswiftc "$SWIFTUI_MACROS"
-    BIN=$(swift build $BUILD_FLAGS --show-bin-path \
-        -Xswiftc -load-plugin-library -Xswiftc "$SWIFTUI_MACROS")/TwinTV
-elif [ -n "$SDK_VER" ]; then
-    swift build $BUILD_FLAGS \
-        -Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker "$SDK_VER"
-    BIN=$(swift build $BUILD_FLAGS --show-bin-path)/TwinTV
+
+# 明确指定 SDK 以使 macOS 26+ 使用原生玻璃效果。最低系统版本保持 15.0。
+SDK_VER=$(xcrun --sdk macosx --show-sdk-version)
+VERSION=$(plutil -extract CFBundleShortVersionString raw Support/Info.plist)
+# Swift Build 会用机器的逻辑核心总数覆盖整模块编译的线程数。
+# 使用 SwiftPM 原生构建引擎，使本机设置的并发限制也适用于发布配置。
+set -- -j 2 -c release --arch arm64 --build-system native --disable-index-store \
+    -Xswiftc -num-threads -Xswiftc 2 \
+    -Xswiftc -file-prefix-map -Xswiftc "$ROOT=/TwinTV" \
+    -debug-info-format none \
+    -Xlinker -platform_version -Xlinker macos -Xlinker 15.0 -Xlinker "$SDK_VER"
+if [ -n "$SWIFTUI_MACROS" ]; then
+    set -- "$@" -Xswiftc -load-plugin-library -Xswiftc "$SWIFTUI_MACROS"
+fi
+swift build "$@"
+BIN=$(swift build "$@" --show-bin-path)/TwinTV
+test -x "$BIN"
+
+if [ "$MODE" = dmg ]; then
+    OUT=${TWINTV_RELEASE_DIR:-"$ROOT/build/release"}
+    mkdir -p "$OUT"
+    OUT=$(cd "$OUT" && pwd -P)
+    if [ "$OUT" = "$ROOT/build" ]; then
+        echo "请为发行包指定独立目录，保留本机应用。" >&2
+        exit 1
+    fi
+    IDENTITY=-
 else
-    swift build $BUILD_FLAGS
-    BIN=$(swift build $BUILD_FLAGS --show-bin-path)/TwinTV
-fi
-
-# 本机数据不在 .app 里，签名和替换包都不许碰它们：
-#   ~/Library/Caches/com.wiliwili.mac            播放缓存、图片缓存
-#   ~/Library/Application Support/com.wiliwili.mac  兴趣画像、下载
-#   钥匙串 service com.wiliwili.mac              登录 Cookie
-# 先在临时目录装好并签名，成功后才换掉旧包。签名失败就留下原来的 TwinTV.app。
-STAGED="$ROOT/build/.TwinTV.app.staging"
-rm -rf "$STAGED"
-mkdir -p "$STAGED/Contents/MacOS" "$STAGED/Contents/Resources"
-cp "$BIN" "$STAGED/Contents/MacOS/TwinTV"
-cp "$ROOT/Support/Info.plist" "$STAGED/Contents/Info.plist"
-cp -R "$WILIWILI_RES/i18n" "$STAGED/Contents/Resources/i18n"
-cp -R "$WILIWILI_RES/svg" "$STAGED/Contents/Resources/svg"
-cp "$ROOT/Support/Icon/AppIcon.icns" "$STAGED/Contents/Resources/AppIcon.icns"
-# 开源图标（Material Symbols / MDI / Lucide，来源与许可见 Support/Icons/LICENSES.md）
-mkdir -p "$STAGED/Contents/Resources/icons"
-cp "$ROOT"/Support/Icons/*.svg "$ROOT/Support/Icons/LICENSES.md" "$STAGED/Contents/Resources/icons/"
-# Anime4K 着色器（bloc97/Anime4K，MIT，见 Support/Anime4K/LICENSE）
-mkdir -p "$STAGED/Contents/Resources/anime4k"
-cp "$ROOT"/Support/Anime4K/*.glsl "$ROOT/Support/Anime4K/LICENSE" "$STAGED/Contents/Resources/anime4k/"
-
-# 签名身份要和上一份包一致。ad-hoc 每次 cdhash 都变，钥匙串会认为是另一个程序，登录态就像没了。
-# 优先：SIGN_IDENTITY、当前包已有的正式证书、Developer ID、Apple Development。
-IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
-IDENTITY="${SIGN_IDENTITY:-}"
-if [ -z "$IDENTITY" ] && [ -d "$APP" ]; then
-    CURRENT=$(codesign -dv "$APP" 2>&1 | sed -n 's/^Authority=//p' | head -1 || true)
-    case "$CURRENT" in
-        ""|*"ad-hoc"*|*"Ad-hoc"*) ;;
-        *)
-            if printf '%s\n' "$IDENTITIES" | grep -F "\"$CURRENT\"" >/dev/null 2>&1; then
-                IDENTITY=$CURRENT
+    OUT="$ROOT/build"
+    mkdir -p "$OUT"
+    IDENTITY=${SIGN_IDENTITY:-}
+    if [ -z "$IDENTITY" ]; then
+        # 日常开发包沿用已有签名。签名身份不可用时保留原件。
+        if [ -d "$OUT/TwinTV.app" ]; then
+            IDENTITY=$(codesign -dv "$OUT/TwinTV.app" 2>&1 | sed -n 's/^Authority=//p' | head -1 || true)
+            if [ -z "$IDENTITY" ]; then
+                codesign -dv "$OUT/TwinTV.app" 2>&1 | grep -q 'Signature=adhoc' || exit 1
+                IDENTITY=-
             fi
-            ;;
-    esac
+        else
+            IDENTITIES=$(security find-identity -v -p codesigning 2>/dev/null || true)
+            for KIND in "Developer ID Application" "Apple Development"; do
+                IDENTITY=$(printf '%s\n' "$IDENTITIES" | grep "\"$KIND" | head -1 | sed -E 's/.*"(.*)".*/\1/' || true)
+                [ -n "$IDENTITY" ] && break
+            done
+            IDENTITY=${IDENTITY:--}
+        fi
+    fi
 fi
-if [ -z "$IDENTITY" ]; then
-    for KIND in "Developer ID Application" "Apple Development"; do
-        IDENTITY=$(printf '%s\n' "$IDENTITIES" | grep "\"$KIND" | head -1 | sed -E 's/.*"(.*)".*/\1/' || true)
-        [ -n "$IDENTITY" ] && break
-    done
-fi
-if [ -n "$IDENTITY" ]; then
-    codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$STAGED"
-    echo "已用正式证书签名：$IDENTITY"
-else
-    if [ -d "$APP" ]; then
-        rm -rf "$STAGED"
-        echo "没有可用的正式证书。已保留原来的 TwinTV.app，以及播放缓存、图片缓存和钥匙串登录。" >&2
-        echo "不改用 ad-hoc：那会换成新的签名，旧登录态读不出来。" >&2
+APP="$OUT/TwinTV.app"
+WORK=$(mktemp -d "$OUT/.twintv.XXXXXXXX")
+STAGE="$WORK/TwinTV.app"
+cleanup() {
+    if [ -d "$WORK/old.app" ] && [ ! -e "$APP" ]; then
+        mv "$WORK/old.app" "$APP" || return
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+R="$STAGE/Contents/Resources"
+mkdir -p "$STAGE/Contents/MacOS" "$R/svg" "$R/icons/Licenses" "$R/anime4k" "$R/Licenses"
+EXE="$STAGE/Contents/MacOS/TwinTV"
+cp -X "$BIN" "$EXE"
+xcrun strip -S -x "$EXE"
+cp -X Support/Info.plist "$STAGE/Contents/Info.plist"
+cp -X Support/Icon/AppIcon.icns PRIVACY.md "$R/"
+cp -X LICENSE "$R/Licenses/GPL-3.0.txt"
+cp -X THIRD_PARTY.md "$R/Licenses/"
+for locale in Support/wiliwili/i18n/*; do
+    [ -d "$locale" ] || continue
+    folder="$R/i18n/$(basename "$locale")"
+    mkdir -p "$folder"
+    cp -X "$locale"/*.json "$folder/"
+done
+for name in widget-video-play-count widget-video-danmaku widget-up; do
+    cp -X "Support/wiliwili/svg/$name.svg" "$R/svg/"
+done
+cp -X Support/Icons/*.svg Support/Icons/LICENSES.md "$R/icons/"
+cp -X Support/Icons/Licenses/*.txt "$R/icons/Licenses/"
+cp -X Support/Anime4K/*.glsl Support/Anime4K/LICENSE "$R/anime4k/"
+if [ "$MODE" = dmg ]; then
+    if LC_ALL=C grep -aFq "$HOME/" "$EXE"; then
+        echo "公开包中检测到本机个人路径，已停止打包。" >&2
         exit 1
     fi
-    codesign --force --sign - --timestamp=none "$STAGED"
-    echo "未找到正式证书，首次包使用 ad-hoc 签名（之后有正式证书会固定下来）"
+    plutil -insert TwinTVDistribution -string "adhoc" "$STAGE/Contents/Info.plist"
 fi
-rm -rf "$APP"
-mv "$STAGED" "$APP"
-echo "已生成 ${APP}（未改动 ~/Library 里的缓存和登录数据）"
-
-if [ "${1:-}" = "run" ]; then
-    open "$APP"
-elif [ "${1:-}" = "dmg" ]; then
-    VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/Support/Info.plist" 2>/dev/null || echo "0.0.0")
-    STAGE="$ROOT/build/dmg-stage"
-    DMG="$ROOT/build/TwinTV-$VERSION.dmg"
-    rm -rf "$STAGE" "$DMG"
-    mkdir -p "$STAGE"
-    cp -R "$APP" "$STAGE/"
-    ln -s /Applications "$STAGE/Applications"
-    hdiutil create -volname "双台 TwinTV" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
-    rm -rf "$STAGE"
-    echo "已生成 $DMG"
+chmod -R a+rX,go-w "$STAGE"
+test "$(lipo -archs "$EXE")" = arm64
+xcrun vtool -show-build "$EXE" | grep -Eq 'minos 15\.0([.]0)?$'
+codesign --force --options runtime --timestamp=none --sign "$IDENTITY" "$STAGE"
+codesign --verify --strict --deep "$STAGE"
+if [ "$MODE" = dmg ]; then
+    "$EXE" --verify-installation
+    codesign -dv "$STAGE" 2>&1 | grep -q 'Signature=adhoc'
+    DMG="TwinTV-$VERSION-arm64.dmg"
+    VOLUME="$WORK/volume"
+    mkdir "$VOLUME"
+    mv "$STAGE" "$VOLUME/"
+    STAGE="$VOLUME/TwinTV.app"
+    ln -s /Applications "$VOLUME/Applications"
+    cp -X "Support/安装说明.txt" "$VOLUME/"
+    chmod 755 "$VOLUME"
+    chmod 644 "$VOLUME/安装说明.txt"
+    if diskutil image create from --help 2>&1 | grep -q -- '--volumeName'; then
+        diskutil image create from --volumeName "TwinTV $VERSION" --format UDZO "$VOLUME" "$WORK/$DMG"
+    else
+        hdiutil create -volname "TwinTV $VERSION" -srcfolder "$VOLUME" -format UDZO -fs HFS+ "$WORK/$DMG"
+    fi
+    hdiutil verify "$WORK/$DMG" >/dev/null
+    (cd "$WORK" && shasum -a 256 "$DMG" > SHA256SUMS.txt)
+    mv -f "$WORK/$DMG" "$OUT/$DMG"
+    mv -f "$WORK/SHA256SUMS.txt" "$OUT/SHA256SUMS.txt"
+    echo "发行镜像 ${OUT}/${DMG}，临时签名，未经 Apple 公证。"
 fi
+if [ -e "$APP" ]; then mv "$APP" "$WORK/old.app"; fi
+mv "$STAGE" "$APP"
+echo "已生成 $APP"
+if [ "$MODE" = run ]; then open "$APP"; fi

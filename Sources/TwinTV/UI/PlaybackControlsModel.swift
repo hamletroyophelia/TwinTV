@@ -46,6 +46,7 @@ final class PlaybackControlsModel {
     @ObservationIgnored private var observations: [NSKeyValueObservation] = []
     @ObservationIgnored private var itemID: ObjectIdentifier?
     @ObservationIgnored private var noticeTask: Task<Void, Never>?
+    @ObservationIgnored private var mediaOptionsTask: Task<Void, Never>?
     @ObservationIgnored private var audioGroup: AVMediaSelectionGroup?
     @ObservationIgnored private var subtitleGroup: AVMediaSelectionGroup?
     @ObservationIgnored private var bitrateSampleTick = 0
@@ -59,10 +60,15 @@ final class PlaybackControlsModel {
     /// 最近接上播放器的控制模型（长按加速的键盘处理用它找到正在播的播放器）。
     @ObservationIgnored static weak var current: PlaybackControlsModel?
 
-    func attach(_ player: AVPlayer) {
-        guard self.player !== player else { return }
+    /// HLS on demand may also have a numeric configuredTimeOffsetFromLive.
+    /// Use the presenting page's playback type, including while the item is loading.
+    private(set) var isLivePlayback = false
+
+    func attach(_ player: AVPlayer, live: Bool = false) {
+        guard self.player !== player || isLivePlayback != live else { return }
         detach()
         self.player = player
+        isLivePlayback = live
         Self.current = self
         seekDriver.bind { [weak self] request, token in
             self?.performSeek(request, token: token)
@@ -70,12 +76,14 @@ final class PlaybackControlsModel {
         // 记住的音量、静音与倍速：每次打开播放器都沿用上次的设置。
         player.volume = Float(PlayerPreferences.savedVolume)
         player.isMuted = PlayerPreferences.savedMuted
-        player.defaultRate = Float(effectiveRate(for: player))
+        player.defaultRate = Float(effectiveRate)
         if player.timeControlStatus == .playing, player.rate != player.defaultRate { player.rate = player.defaultRate }
-        applyTimePitch(rate: effectiveRate(for: player))
-        volume = Double(player.volume)
-        isMuted = player.isMuted
-        isPlaying = Self.shouldPause(status: player.timeControlStatus, rate: player.rate)
+        applyTimePitch(rate: effectiveRate)
+        let initialVolume = Double(player.volume)
+        if volume != initialVolume { volume = initialVolume }
+        if isMuted != player.isMuted { isMuted = player.isMuted }
+        let initialPlaying = Self.shouldPause(status: player.timeControlStatus, rate: player.rate)
+        if isPlaying != initialPlaying { isPlaying = initialPlaying }
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(value: 1, timescale: 4), queue: .main
         ) { [weak self] time in
@@ -86,18 +94,25 @@ final class PlaybackControlsModel {
         observations = [
             player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, _ in
                 let playing = Self.shouldPause(status: player.timeControlStatus, rate: player.rate)
-                Task { @MainActor in self?.isPlaying = playing }
+                Task { @MainActor in
+                    guard let self, self.player === player, self.isPlaying != playing else { return }
+                    self.isPlaying = playing
+                }
             },
             player.observe(\.volume, options: [.new]) { [weak self] player, _ in
+                let nextVolume = Double(player.volume)
                 Task { @MainActor in
-                    self?.volume = Double(player.volume)
-                    UserDefaults.standard.set(Double(player.volume), forKey: PlayerPreferences.savedVolumeKey)
+                    guard let self, self.player === player, self.volume != nextVolume else { return }
+                    self.volume = nextVolume
+                    UserDefaults.standard.set(nextVolume, forKey: PlayerPreferences.savedVolumeKey)
                 }
             },
             player.observe(\.isMuted, options: [.new]) { [weak self] player, _ in
+                let muted = player.isMuted
                 Task { @MainActor in
-                    self?.isMuted = player.isMuted
-                    UserDefaults.standard.set(player.isMuted, forKey: PlayerPreferences.savedMutedKey)
+                    guard let self, self.player === player, self.isMuted != muted else { return }
+                    self.isMuted = muted
+                    UserDefaults.standard.set(muted, forKey: PlayerPreferences.savedMutedKey)
                 }
             },
         ]
@@ -108,6 +123,15 @@ final class PlaybackControlsModel {
         seekDriver.reset()
         scrubbing = false
         chromeVisibility.removeAll()
+        noticeTask?.cancel()
+        noticeTask = nil
+        thumbnailTask?.cancel()
+        thumbnailTask = nil
+        gifTask?.cancel()
+        gifTask = nil
+        gifFrames.removeAll()
+        mediaOptionsTask?.cancel()
+        mediaOptionsTask = nil
         if let timeObserver {
             player?.removeTimeObserver(timeObserver)
         }
@@ -116,11 +140,22 @@ final class PlaybackControlsModel {
         itemID = nil
         audioGroup = nil
         subtitleGroup = nil
-        audioTracks = []
-        subtitleTracks = []
-        selectedAudioTrackID = nil
-        selectedSubtitleTrackID = nil
-        networkBitrate = 0
+        if isLivePlayback { isLivePlayback = false }
+        if isPlaying { isPlaying = false }
+        if holdSpeeding { holdSpeeding = false }
+        if isRecordingGIF { isRecordingGIF = false }
+        if isEncodingGIF { isEncodingGIF = false }
+        if currentTime != 0 { currentTime = 0 }
+        if duration != 0 { duration = 0 }
+        if !audioTracks.isEmpty { audioTracks = [] }
+        if !subtitleTracks.isEmpty { subtitleTracks = [] }
+        if hasSubtitles { hasSubtitles = false }
+        if subtitlesEnabled { subtitlesEnabled = false }
+        if selectedAudioTrackID != nil { selectedAudioTrackID = nil }
+        if selectedSubtitleTrackID != nil { selectedSubtitleTrackID = nil }
+        if networkBitrate != 0 { networkBitrate = 0 }
+        if notice != nil { notice = nil }
+        if screenshotThumbnail != nil { screenshotThumbnail = nil }
         abLoop.clear()
         detachSnapshotOutput()
         player = nil
@@ -145,23 +180,25 @@ final class PlaybackControlsModel {
     /// 用户按下播放：立刻按目标倍速起播，不等“先缓冲够再放”（QuickTime 点播放就是马上出声）。
     private func playFromUser() {
         guard let player else { return }
-        let rate = effectiveRate(for: player)
+        let rate = effectiveRate
         player.defaultRate = Float(rate)
         applyTimePitch(rate: rate)
         player.playImmediately(atRate: Float(rate))
     }
 
     func skip(_ seconds: Double) {
-        guard !isLivePlayback else { return }
+        guard !isLivePlayback, seconds.isFinite, duration.isFinite, duration > 0 else { return }
         scrubbing = false
-        let target = max(0, min(duration, currentTime + seconds))
+        let clock = player?.currentTime().seconds
+        let origin = publishesPlaybackClock ? currentTime : (clock.flatMap { $0.isFinite ? $0 : nil } ?? currentTime)
+        let target = max(0, min(duration, origin + seconds))
         if target != currentTime { currentTime = target }
         seekDriver.seek(seconds: target, precise: true)
     }
 
     /// 逐帧步进（`,` 上一帧 / `.` 下一帧）：暂停播放并精确推进 1 帧，无法原生步进时按 1/30 秒精确跳转。
     func stepFrame(by count: Int) {
-        guard count != 0, let player, let item = player.currentItem else { return }
+        guard !isLivePlayback, count != 0, let player, let item = player.currentItem else { return }
         if Self.shouldPause(status: player.timeControlStatus, rate: player.rate) {
             player.pause()
             isPlaying = false
@@ -205,7 +242,7 @@ final class PlaybackControlsModel {
 
     /// 松手：精确落到目标帧。
     func finishScrub(toFraction fraction: Double) {
-        guard let target = fractionSeconds(fraction) else {
+        guard !isLivePlayback, let target = fractionSeconds(fraction) else {
             scrubbing = false
             return
         }
@@ -215,14 +252,14 @@ final class PlaybackControlsModel {
     }
 
     func seek(toFraction fraction: Double) {
-        guard let target = fractionSeconds(fraction) else { return }
+        guard !isLivePlayback, let target = fractionSeconds(fraction) else { return }
         scrubbing = false
         if target != currentTime { currentTime = target }
         seekDriver.seek(seconds: target, precise: true)
     }
 
     private func fractionSeconds(_ fraction: Double) -> Double? {
-        guard duration.isFinite, duration > 0 else { return nil }
+        guard fraction.isFinite, duration.isFinite, duration > 0 else { return nil }
         return min(max(fraction, 0), 1) * duration
     }
 
@@ -296,29 +333,16 @@ final class PlaybackControlsModel {
         player.isMuted.toggle()
     }
 
-    /// 直播始终 1 倍速。时长经常还没标成 indefinite，但只要设了直播偏移就不能用点播里记住的 1.5 / 2 倍，
-    /// 否则会一下冲到直播点，缓冲空了就卡住，新片段到了再冲，画面一顿一跳。
-    private func effectiveRate(for player: AVPlayer) -> Double {
-        if let item = player.currentItem, Self.isLiveItem(item) { return 1 }
-        return playbackRate
-    }
-
-    var isLivePlayback: Bool {
-        guard let item = player?.currentItem else { return false }
-        return Self.isLiveItem(item)
-    }
-
-    static func isLiveItem(_ item: AVPlayerItem) -> Bool {
-        item.duration.isIndefinite || item.configuredTimeOffsetFromLive.isNumeric
-    }
+    private var effectiveRate: Double { isLivePlayback ? 1 : playbackRate }
 
     func setRate(_ value: Double) {
-        playbackRate = value
+        guard !isLivePlayback, value.isFinite, value > 0 else { return }
+        if playbackRate != value { playbackRate = value }
         UserDefaults.standard.set(value, forKey: PlayerPreferences.savedRateKey)
-        guard let player, !isLivePlayback else { return }
+        guard let player else { return }
         applyTimePitch(rate: value)
-        player.defaultRate = Float(value)
-        if player.timeControlStatus == .playing { player.rate = Float(value) }
+        if player.defaultRate != Float(value) { player.defaultRate = Float(value) }
+        if player.timeControlStatus == .playing, player.rate != Float(value) { player.rate = Float(value) }
     }
 
     func toggleSubtitles() {
@@ -339,8 +363,7 @@ final class PlaybackControlsModel {
 
     /// 开始长按加速：临时用设置里的倍速播放（直播不加速），不改记住的倍速。
     func beginHoldSpeed() {
-        guard let player, !holdSpeeding else { return }
-        if let item = player.currentItem, Self.isLiveItem(item) { return }
+        guard let player, !holdSpeeding, !isLivePlayback, player.timeControlStatus == .playing else { return }
         holdSpeeding = true
         applyTimePitch(rate: PlayerPreferences.holdRate)
         player.rate = Float(PlayerPreferences.holdRate)
@@ -351,7 +374,7 @@ final class PlaybackControlsModel {
         guard holdSpeeding else { return }
         holdSpeeding = false
         guard let player, player.timeControlStatus != .paused || player.rate != 0 else { return }
-        let rate = effectiveRate(for: player)
+        let rate = effectiveRate
         applyTimePitch(rate: rate)
         player.rate = Float(rate)
     }
@@ -363,12 +386,12 @@ final class PlaybackControlsModel {
     }
 
     func setPictureInPicture(active: Bool, available: Bool) {
-        pictureInPictureActive = active
-        pictureInPictureAvailable = available
+        if pictureInPictureActive != active { pictureInPictureActive = active }
+        if pictureInPictureAvailable != available { pictureInPictureAvailable = available }
     }
 
     func setFullScreen(_ active: Bool) {
-        fullScreenActive = active
+        if fullScreenActive != active { fullScreenActive = active }
     }
 
     func cycleAudioTrack() {
@@ -744,12 +767,30 @@ final class PlaybackControlsModel {
     private func synchronize(at time: CMTime) {
         // @Observable 每次赋值都会通知读者（即使值没变），所以只在真的变了时才写。
         // 控制条藏着或正在拖动时不写 currentTime：拖动中写它会重画进度条、打断手势。
-        let seconds = time.seconds.isFinite ? time.seconds : 0
-        if !scrubbing, publishesPlaybackClock, seconds != currentTime { currentTime = seconds }
         guard let player, let item = player.currentItem else { return }
+        let nextID = ObjectIdentifier(item)
+        let changed = itemID != nextID
+        if changed {
+            itemID = nextID
+            abLoop.clear()
+            seekDriver.reset()
+            scrubbing = false
+            duration = 0
+            networkBitrate = 0
+            audioGroup = nil
+            subtitleGroup = nil
+            audioTracks = []
+            subtitleTracks = []
+        }
+        let seconds = time.seconds.isFinite ? time.seconds : 0
+        if !scrubbing, publishesPlaybackClock,
+            abs(seconds - currentTime) >= 0.01 || (seconds == 0 && currentTime != 0)
+        {
+            currentTime = seconds
+        }
         let itemDuration = item.duration.seconds
         if itemDuration.isFinite, itemDuration > 0, itemDuration != duration { duration = itemDuration }
-        if Self.isLiveItem(item) {
+        if isLivePlayback {
             if player.defaultRate != 1 { player.defaultRate = 1 }
             if !holdSpeeding, player.rate > 0, player.rate != 1 {
                 applyTimePitch(rate: 1)
@@ -768,41 +809,43 @@ final class PlaybackControlsModel {
                 if bitrate.isFinite, bitrate > 0, bitrate != networkBitrate { networkBitrate = bitrate }
             }
         }
-        let nextID = ObjectIdentifier(item)
-        guard itemID != nextID else { return }
-        itemID = nextID
-        abLoop.clear()
-        let pitchRate = holdSpeeding ? PlayerPreferences.holdRate : effectiveRate(for: player)
+        guard changed else { return }
+        let pitchRate = holdSpeeding ? PlayerPreferences.holdRate : effectiveRate
         applyTimePitch(rate: pitchRate)
         // 不再在起播时常驻挂载 32BGRA VideoOutput，保持 Apple Silicon 零拷贝硬件直出（截图/GIF 时按需挂载并立刻卸载）。
         if !isRecordingGIF { detachSnapshotOutput() }
-        subtitlesEnabled = false
-        selectedSubtitleTrackID = nil
-        selectedAudioTrackID = nil
+        if subtitlesEnabled { subtitlesEnabled = false }
+        if selectedSubtitleTrackID != nil { selectedSubtitleTrackID = nil }
+        if selectedAudioTrackID != nil { selectedAudioTrackID = nil }
         loadMediaOptions(for: item)
     }
 
     private func loadMediaOptions(for item: AVPlayerItem) {
-        Task {
+        mediaOptionsTask?.cancel()
+        mediaOptionsTask = Task { [weak self] in
             async let audibleResult = try? item.asset.loadMediaSelectionGroup(for: .audible)
             async let legibleResult = try? item.asset.loadMediaSelectionGroup(for: .legible)
             let audible = await audibleResult
             let legible = await legibleResult
-            guard item === player?.currentItem else { return }
-            audioGroup = audible
-            subtitleGroup = legible
-            audioTracks = makeTracks(audible?.options ?? [])
-            subtitleTracks = makeTracks(legible?.options ?? [])
-            hasSubtitles = !subtitleTracks.isEmpty
-            if hasSubtitles { item.textStyleRules = FontSettings.avTextStyleRules() }
+            guard let self, !Task.isCancelled, item === self.player?.currentItem else { return }
+            self.audioGroup = audible
+            self.subtitleGroup = legible
+            let nextAudio = self.makeTracks(audible?.options ?? [])
+            let nextSubtitles = self.makeTracks(legible?.options ?? [])
+            if !self.audioTracks.isEmpty || !nextAudio.isEmpty { self.audioTracks = nextAudio }
+            if !self.subtitleTracks.isEmpty || !nextSubtitles.isEmpty { self.subtitleTracks = nextSubtitles }
+            let nextHasSubtitles = !nextSubtitles.isEmpty
+            if self.hasSubtitles != nextHasSubtitles { self.hasSubtitles = nextHasSubtitles }
+            if nextHasSubtitles { item.textStyleRules = FontSettings.avTextStyleRules() }
             if let audible {
-                selectedAudioTrackID = trackID(
-                    for: item.currentMediaSelection.selectedMediaOption(in: audible))
+                let audioID = self.trackID(for: item.currentMediaSelection.selectedMediaOption(in: audible))
+                if self.selectedAudioTrackID != audioID { self.selectedAudioTrackID = audioID }
             }
             if let legible {
-                selectedSubtitleTrackID = trackID(
-                    for: item.currentMediaSelection.selectedMediaOption(in: legible))
-                subtitlesEnabled = selectedSubtitleTrackID != nil
+                let subID = self.trackID(for: item.currentMediaSelection.selectedMediaOption(in: legible))
+                if self.selectedSubtitleTrackID != subID { self.selectedSubtitleTrackID = subID }
+                let enabled = subID != nil
+                if self.subtitlesEnabled != enabled { self.subtitlesEnabled = enabled }
             }
         }
     }

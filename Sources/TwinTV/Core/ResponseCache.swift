@@ -88,11 +88,9 @@ actor ResponseCache {
         parameters: [(String, String)] = [],
         scope: String = ""
     ) -> String {
-        let sorted = parameters
-            .sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0 }
-            .map { "\($0.0)=\($0.1)" }
-            .joined(separator: "&")
-        let base = sorted.isEmpty ? url : "\(url)?\(sorted)"
-        return scope.isEmpty ? base : "\(base)#scope=\(scope)"
+        let sorted = parameters.sorted { $0.0 == $1.0 ? $0.1 < $1.1 : $0.0 < $1.0 }
+        let query = WBI.encodeQuery(sorted)
+        let base = query.isEmpty ? url : "\(url)?\(query)"
+        return scope.isEmpty ? base : "\(base)#scope=\(WBI.escape(scope))"
     }
 }

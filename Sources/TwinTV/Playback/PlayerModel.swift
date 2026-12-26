@@ -100,10 +100,12 @@ final class PlayerModel {
     /// 封面（仅音频播放时铺在画面区域）。
     var coverURL: URL?
     var audioOnly: Bool { streamOptions.audioOnly }
+    private(set) var supportsAudioOnly = false
+    private(set) var switchError: String?
 
     /// 仅音频：只取音频流，不下载画面；从当前位置继续。
     func setAudioOnly(_ on: Bool) {
-        guard streamOptions.audioOnly != on else { return }
+        guard supportsAudioOnly, streamOptions.audioOnly != on else { return }
         streamOptions.audioOnly = on
         PlaybackCenter.shared.setPlaying(player.timeControlStatus == .playing && !on, owner: self)
         restartStream()
@@ -113,8 +115,12 @@ final class PlayerModel {
     @ObservationIgnored private var statusObservation: NSKeyValueObservation?
     /// 当前分 P 播放到结尾时调用（每个 item 一次），由播放页按“播放方式”决定下一步。
     var onEnded: (@MainActor () -> Void)?
+    @ObservationIgnored var onNext: (@MainActor () -> Void)?
+    @ObservationIgnored private var switchTask: Task<Void, Never>?
+    @ObservationIgnored private var streamVersion: UInt64 = 0
+    @ObservationIgnored private var appliedOptions = PlaybackSession.StreamOptions()
     private var endObserver: NSObjectProtocol?
-    private var lastReport = Date.distantPast
+    @ObservationIgnored private var lastReportWallTime: CFTimeInterval = -.infinity
     /// 上报间隔：与网页端心跳同量级，足够让“历史记录”续播准确，又不频繁请求。
     private static let reportInterval: TimeInterval = 15
 
@@ -140,11 +146,15 @@ final class PlayerModel {
     }
 
     private func publishNowPlaying() {
-        guard player.currentItem != nil else { return }
-        NowPlaying.update(player: player, title: nowPlayingTitle, artist: nowPlayingArtist, duration: duration)
+        guard player.currentItem != nil, PlaybackCenter.shared.isOwner(self) else { return }
+        NowPlaying.update(player: player, title: nowPlayingTitle, artist: nowPlayingArtist, duration: duration, next: onNext)
     }
 
-    init() {
+    private let downloadStore: DownloadManager?
+    var downloads: DownloadManager { downloadStore ?? .shared }
+
+    init(downloads: DownloadManager? = nil) {
+        self.downloadStore = downloads
         player.automaticallyWaitsToMinimizeStalling = true
         player.preventsDisplaySleepDuringVideoPlayback = true
         // 播放/暂停变化时更新控制中心（其余时间系统按速率自行推算进度）。
@@ -153,10 +163,11 @@ final class PlayerModel {
         }
         // 同步防息屏断言：仅在有画面的实际播放期间阻止息屏（仅音频模式下允许屏幕正常熄灭）。
         statusObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, _ in
-            let playing = player.timeControlStatus == .playing
             Task { @MainActor in
                 guard let self else { return }
+                let playing = self.player.timeControlStatus == .playing
                 PlaybackCenter.shared.setPlaying(playing && !self.audioOnly, owner: self)
+                if !playing, self.player.timeControlStatus == .paused { self.recordLocalProgress() }
             }
         }
         timeObserver = player.addPeriodicTimeObserver(
@@ -164,14 +175,15 @@ final class PlayerModel {
         ) { [weak self] time in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                let sec = time.seconds.isFinite ? time.seconds : 0
+                guard self.player.currentItem != nil, time.seconds.isFinite else { return }
+                let sec = max(0, time.seconds)
                 if abs(sec - self.currentTime) >= 0.05 {
                     self.currentTime = sec
                 }
                 self.skipClipIfNeeded()
                 self.skipSponsorIfNeeded()
                 if self.player.timeControlStatus == .playing,
-                    Date().timeIntervalSince(self.lastReport) > Self.reportInterval
+                    CACurrentMediaTime() - self.lastReportWallTime > Self.reportInterval
                 {
                     self.reportProgress()
                 }
@@ -185,6 +197,7 @@ final class PlayerModel {
         let referer: String
         /// 用于取 CC 字幕（番剧的每集也有 bvid）。
         var bvid = ""
+        var series = false
         let fetch: @Sendable () async throws -> PlayURL
 
         static func video(bvid: String, cid: UInt64) -> Request {
@@ -194,23 +207,36 @@ final class PlayerModel {
         }
 
         static func episode(epID: UInt64, cid: UInt64, bvid: String = "") -> Request {
-            Request(cid: cid, referer: "https://www.bilibili.com/bangumi/play/ep\(epID)", bvid: bvid) {
+            Request(cid: cid, referer: "https://www.bilibili.com/bangumi/play/ep\(epID)", bvid: bvid, series: true) {
                 try await BiliAPI.getSeasonURL(cid: cid)
             }
         }
     }
 
     private(set) var lastRequest: Request?
+    @ObservationIgnored private var progressStore: PlaybackProgress?
+    @ObservationIgnored private var playbackAccount = -1
+    @ObservationIgnored private var finished = false
+
+    private func recordLocalProgress() {
+        guard let request = lastRequest, let progressStore,
+              UserDefaults.standard.bool(forKey: AppSettings.Key.resumePlayback) else { return }
+        progressStore.save(String(request.cid), time: currentTime, duration: duration, finished: finished)
+    }
 
     /// 加载并播放一个分 P。`startTime` 为续播位置（秒）。
     func load(bvid: String, cid: UInt64, startTime: Double? = nil) {
         load(.video(bvid: bvid, cid: cid), startTime: startTime)
     }
 
-    func load(_ request: Request, startTime: Double? = nil) {
+    func load(_ request: Request, startTime: Double? = nil, localOnly: Bool = false) {
+        stop()
         lastRequest = request
         let cid = request.cid
-        stop()
+        finished = false
+        playbackAccount = AccountModel.shared.sessionVersion
+        progressStore = PlaybackProgress(scope: AccountModel.shared.scope)
+        let resumeEnabled = UserDefaults.standard.bool(forKey: AppSettings.Key.resumePlayback)
         resumedFrom = nil
         clipRanges = []
         seekExtras = SeekBarExtras()
@@ -225,6 +251,19 @@ final class PlayerModel {
         danmakuVersion += 1
         airdropComments = []
         subtitleTracks = []
+        if localOnly {
+            // 从下载页进入时直接打开本机分片，不尝试网络取流、弹幕或上报。
+            progressReporter = nil
+            watchTracker = nil
+            guard let local = downloads.localFile(cid: cid) else {
+                status = .failed("下载文件已移动或损坏，请返回下载页重新下载。")
+                return
+            }
+            let initial = progressStore?.start(String(cid), explicit: startTime, enabled: resumeEnabled)
+            if startTime == nil { resumedFrom = initial }
+            startLocal(local.url, qualityName: local.item.qualityName, startTime: initial, token: token)
+            return
+        }
         // 弹幕、空降助手与取流并行；失败不影响播放。
         loadSponsorSegments(bvid: request.bvid, cid: cid, token: token)
         trackTask { [weak self] in
@@ -235,9 +274,11 @@ final class PlayerModel {
             self.refreshLocalAirdrop()
         }
         // 已下载的视频：直接播本地文件，不取流（弹幕、高能进度条、空降助手仍在线取，失败不影响播放）。
-        if let local = DownloadManager.shared.localFile(cid: cid) {
+        if let local = downloads.localFile(cid: cid) {
             loadSeekExtras(bvid: request.bvid, cid: cid, token: token)
-            startLocal(local.url, qualityName: local.item.qualityName, startTime: startTime, token: token)
+            let initial = progressStore?.start(String(cid), explicit: startTime, enabled: resumeEnabled)
+            if startTime == nil { resumedFrom = initial }
+            startLocal(local.url, qualityName: local.item.qualityName, startTime: initial, token: token)
             return
         }
         trackTask { [weak self] in
@@ -249,14 +290,11 @@ final class PlayerModel {
                 let playerInfo = await info
                 guard token == self.generation, !Task.isCancelled else { return }
                 let subtitles = playerInfo.subtitles
-                // 断点续播：没有指定起点时，用账号里记录的上次位置（离结尾不足 10 秒的不续播）。
-                var startTime = startTime
-                if startTime == nil, UserDefaults.standard.bool(forKey: AppSettings.Key.resumePlayback),
-                    let last = playerInfo.lastPlayTime, Double(playURL.timelength) / 1000 - last > 10
-                {
-                    startTime = last
-                    self.resumedFrom = last
-                }
+                let initial = self.progressStore?.start(
+                    String(cid), explicit: startTime,
+                    remote: self.playbackAccount == AccountModel.shared.sessionVersion ? playerInfo.lastPlayTime : nil,
+                    duration: Double(playURL.timelength) / 1000, enabled: resumeEnabled)
+                if startTime == nil { self.resumedFrom = initial }
                 self.clipRanges = playURL.clipInfoList
                 self.seekExtras.chapters = playerInfo.chapters
                 self.loadSeekExtras(bvid: request.bvid, cid: cid, token: token)
@@ -281,13 +319,13 @@ final class PlayerModel {
                 self.lastReferer = request.referer
                 self.lastSubtitles = subtitles
                 try await self.start(
-                    referer: request.referer, playURL: playURL, startTime: startTime, excluding: [],
+                    referer: request.referer, playURL: playURL, startTime: initial, excluding: [],
                     subtitles: subtitles, token: token)
             } catch is CancellationError {
                 return
             } catch {
                 guard token == self.generation else { return }
-                self.status = .failed((error as? BiliError)?.message ?? error.localizedDescription)
+                self.status = .failed(error.twinUserMessage)
             }
         }
     }
@@ -346,7 +384,7 @@ final class PlayerModel {
         let item = AVPlayerItem(url: file)
         itemObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
-                guard let self, token == self.generation else { return }
+                guard let self, token == self.generation, self.player.currentItem === item else { return }
                 switch item.status {
                 case .readyToPlay:
                     self.status = .playing
@@ -364,7 +402,8 @@ final class PlayerModel {
             forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, token == self.generation else { return }
+                guard let self, token == self.generation, self.player.currentItem === item, !self.finished else { return }
+                self.finished = true
                 self.reportProgress()
                 self.onEnded?()
             }
@@ -373,7 +412,7 @@ final class PlayerModel {
         if let startTime, startTime > 0 {
             player.seek(to: CMTime(seconds: startTime, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
         }
-        PlaybackCenter.shared.claim(owner: self) { [weak self] in self?.stop() }
+        PlaybackCenter.shared.claim(owner: self, pause: { [weak self] in self?.player.pause() }) { [weak self] in self?.stop() }
         player.play()
     }
 
@@ -406,18 +445,30 @@ final class PlayerModel {
 
     private func start(
         referer: String, playURL: PlayURL, startTime: Double?, excluding: Set<PlaybackSession.Codec>,
-        subtitles: [SubtitleTrack] = [], token: UInt64
+        subtitles: [SubtitleTrack] = [], token: UInt64, switching: Bool = false, playIntent: Bool = true
     ) async throws {
-        playingLocalFile = false
-        subtitleTracks = subtitles
+        guard token == generation, !Task.isCancelled else { return }
+        streamVersion &+= 1
+        let version = streamVersion
+        let requested = streamOptions
         let session = try await PlaybackSession.make(
             referer: referer, playURL: playURL, startTime: startTime, excluding: excluding, subtitles: subtitles,
-            allowHDR: allowHDR(for: streamOptions), options: streamOptions)
-        guard token == generation else {
+            allowHDR: allowHDR(for: requested), options: requested)
+        guard token == generation, version == streamVersion, !Task.isCancelled else {
             session.stop()
             return
         }
+        // Keep the old player usable while preparing the new stream. A pause or seek during
+        // the network wait must still apply to the replacement item.
+        let continuing = switching && player.currentItem != nil
+        let shouldPlay = continuing
+            ? PlaybackControlsModel.shouldPause(status: player.timeControlStatus, rate: player.rate) : playIntent
+        let position = continuing ? player.currentTime().seconds : startTime
+        let previous = self.session
         self.session = session
+        appliedOptions = requested
+        playingLocalFile = false
+        subtitleTracks = subtitles
         let codecLabel = switch session.codec {
         case .hevc: "HEVC"
         case .avc: "AVC"
@@ -445,7 +496,7 @@ final class PlayerModel {
         item.audioTimePitchAlgorithm = NativePlaybackTuning.timePitchAlgorithm(forRate: PlayerPreferences.savedRate)
         itemObservation = item.observe(\.status, options: [.new]) { [weak self] item, _ in
             Task { @MainActor in
-                guard let self, token == self.generation else { return }
+                guard let self, token == self.generation, self.player.currentItem === item else { return }
                 switch item.status {
                 case .readyToPlay:
                     self.status = .playing
@@ -454,11 +505,15 @@ final class PlayerModel {
                     self.publishNowPlaying()
                 case .failed:
                     // HEVC 起播失败时换 AVC 重建一次；仍失败才报错。
-                    if let codec = session.codec, codec != .avc, !excluding.contains(codec) {
-                        session.stop()
-                        try? await self.start(
-                            referer: referer, playURL: playURL, startTime: startTime,
-                            excluding: excluding.union([codec]), subtitles: subtitles, token: token)
+                    if let codec = session.codec, codec != .avc, !excluding.contains(codec), version == self.streamVersion {
+                        do {
+                            try await self.start(
+                                referer: referer, playURL: playURL, startTime: position,
+                                excluding: excluding.union([codec]), subtitles: subtitles, token: token, playIntent: shouldPlay)
+                        } catch {
+                            guard token == self.generation, self.player.currentItem === item, !error.isCancellation else { return }
+                            self.status = .failed(error.twinUserMessage)
+                        }
                     } else {
                         self.status = .failed(item.error?.localizedDescription ?? "播放失败")
                     }
@@ -472,14 +527,20 @@ final class PlayerModel {
             forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, token == self.generation else { return }
+                guard let self, token == self.generation, self.player.currentItem === item, !self.finished else { return }
+                self.finished = true
                 self.reportProgress()
                 self.onEnded?()
             }
         }
         player.replaceCurrentItem(with: item)
-        PlaybackCenter.shared.claim(owner: self) { [weak self] in self?.stop() }
-        player.play()
+        previous?.stop()
+        if let position, position.isFinite, position > 0, continuing || session.codec == nil {
+            player.seek(to: CMTime(seconds: position, preferredTimescale: 600),
+                        toleranceBefore: .zero, toleranceAfter: .zero) { _ in }
+        }
+        PlaybackCenter.shared.claim(owner: self, pause: { [weak self] in self?.player.pause() }) { [weak self] in self?.stop() }
+        if shouldPlay { player.play() } else { player.pause() }
     }
 
     /// 按本稿件提供的流整理菜单，并套用记住的偏好（偏好的清晰度没有时取不高于它的最高一档）。
@@ -487,6 +548,7 @@ final class PlayerModel {
         let ids = Set(playURL.dash?.video.map(\.id) ?? [playURL.quality])
         qualityOptions = playURL.acceptQuality.filter { ids.contains($0) }
             .map { QualityOption(id: $0, name: playURL.qualityName($0)) }
+        supportsAudioOnly = !(playURL.dash?.audio.isEmpty ?? true)
         hasHiRes = playURL.dash?.flac != nil
         hasDolbyAudio = !(playURL.dash?.dolby.isEmpty ?? true)
         let defaults = UserDefaults.standard
@@ -532,23 +594,26 @@ final class PlayerModel {
     /// 用同一份播放地址按新选项重建本机 HLS，保持播放位置与播放 / 暂停状态。
     private func restartStream() {
         guard let playURL = lastPlayURL else { return }
+        switchTask?.cancel()
         let position = currentTime
-        let wasPlaying = player.timeControlStatus != .paused
-        generation &+= 1
         let token = generation
-        itemObservation = nil
-        session?.stop()
-        session = nil
+        switchError = nil
         status = .loading
-        Task {
+        switchTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
             do {
-                try await start(
-                    referer: lastReferer, playURL: playURL, startTime: position, excluding: [],
-                    subtitles: lastSubtitles, token: token)
-                if !wasPlaying { player.pause() }
+                try await self.start(
+                    referer: self.lastReferer, playURL: playURL, startTime: position, excluding: [],
+                    subtitles: self.lastSubtitles, token: token, switching: true)
             } catch {
-                guard token == generation else { return }
-                status = .failed((error as? BiliError)?.message ?? error.localizedDescription)
+                guard token == self.generation, !Task.isCancelled else { return }
+                if self.player.currentItem?.status == .readyToPlay {
+                    self.streamOptions = self.appliedOptions
+                    self.status = .playing
+                    self.switchError = "切换失败，已保留原来的播放设置。\(error.twinUserMessage)"
+                } else {
+                    self.status = .failed(error.twinUserMessage)
+                }
             }
         }
     }
@@ -650,12 +715,14 @@ final class PlayerModel {
 
     /// 跳过片头片尾，对应 wiliwili 的“跳过片头片尾”。每段只跳一次（用户手动拖回片头时不再强跳）。
     private func skipClipIfNeeded() {
-        guard UserDefaults.standard.bool(forKey: AppSettings.Key.skipClips), !clipRanges.isEmpty else { return }
+        guard !clipRanges.isEmpty, UserDefaults.standard.bool(forKey: AppSettings.Key.skipClips) else { return }
         for (i, clip) in clipRanges.enumerated() where !skippedClips.contains(i) && clip.end > clip.start {
             guard currentTime >= Double(clip.start), currentTime < Double(clip.end) - 1 else { continue }
             skippedClips.insert(i)
             if clip.clipType == "CLIP_TYPE_ED", Double(clip.end) >= duration - 2 {
                 // 片尾一直到结尾：直接按“播放结束”处理（接下一集等）。
+                finished = true
+                recordLocalProgress()
                 onEnded?()
             } else {
                 seek(to: Double(clip.end))
@@ -664,14 +731,20 @@ final class PlayerModel {
     }
 
     private func reportProgress() {
-        lastReport = Date()
+        lastReportWallTime = CACurrentMediaTime()
+        recordLocalProgress()
+        guard playbackAccount == AccountModel.shared.sessionVersion else { return }
         // 兴趣画像的观看完成度：只记在本机，与“上报播放记录”开关无关。
         if duration > 0, currentTime > 1 { watchTracker?(currentTime / duration) }
         guard let reporter = progressReporter, UserDefaults.standard.bool(forKey: AppSettings.Key.reportHistory),
             currentTime > 1
         else { return }
         let progress = Int(currentTime), total = Int(duration)
-        Task { await reporter(progress, total) }
+        let account = playbackAccount
+        Task {
+            guard account == AccountModel.shared.sessionVersion, AccountModel.shared.isLoggedIn else { return }
+            await reporter(progress, total)
+        }
     }
 
     /// HDR 档的加入条件：设置打开、系统允许 HDR 播放、主屏支持 EDR（最大亮度倍数大于 1）、不在低电量模式。
@@ -706,8 +779,13 @@ final class PlayerModel {
     func stop() {
         PlayerHDRState.shared.active = false
         reportProgress()
+        progressStore = nil
+        playbackAccount = -1
         // 让还在路上的取流、起播结果全部作废并立刻取消在途网络任务。
         generation &+= 1
+        switchTask?.cancel()
+        switchTask = nil
+        switchError = nil
         cancelActiveTasks()
         PlaybackCenter.shared.release(owner: self)
         NowPlaying.clear(player: player)
@@ -723,15 +801,35 @@ final class PlayerModel {
         player.replaceCurrentItem(with: nil)
         session?.stop()
         session = nil
+        lastRequest = nil
+        lastPlayURL = nil
+        lastReferer = ""
+        playingLocalFile = false
+        supportsAudioOnly = false
+        appliedOptions = .init()
+        streamOptions = .init()
+        qualityOptions = []
+        hasHiRes = false
+        hasDolbyAudio = false
+        qualityName = ""
+        playingQuality = 0
+        codecName = ""
+        subtitleTracks = []
+        status = .idle
         currentTime = 0
-        duration = 0
+        if duration != 0 { duration = 0 }
     }
 
     func togglePlay() {
-        if player.timeControlStatus == .paused { player.play() } else { player.pause() }
+        if PlaybackControlsModel.shouldPause(status: player.timeControlStatus, rate: player.rate) { player.pause() }
+        else { player.play() }
     }
 
     func seek(to seconds: Double) {
-        player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        guard seconds.isFinite else { return }
+        finished = false
+        let target = min(max(0, seconds), duration > 0 ? duration : max(0, seconds))
+        player.currentItem?.cancelPendingSeeks()
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
     }
 }

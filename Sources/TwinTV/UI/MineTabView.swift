@@ -21,17 +21,20 @@ struct MineTabView: View {
 
     let onSelect: (VideoCardItem) -> Void
     @State private var account = AccountModel.shared
-    @State private var tab: Tab = .history
+    @Binding var tab: Tab
     @State private var showLogin = false
+    @State private var showInbox = false
+    @State private var confirmExit = false
     @State private var feeds = MineFeedsState()
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-                .padding(.horizontal, TwinSpacing.xl)
-                .padding(.top, 36)
-                .padding(.bottom, TwinSpacing.s)
             if account.isLoggedIn {
+                header
+                    .padding(.horizontal, TwinSpacing.xl)
+                    .padding(.top, TwinSpacing.titleBar)
+                    .padding(.bottom, TwinSpacing.s)
+                accountNotice
                 HStack {
                     TwinTabBar(tabs: Tab.allCases, selection: $tab, title: \.title)
                     Spacer()
@@ -39,11 +42,68 @@ struct MineTabView: View {
                 .padding(.horizontal, TwinSpacing.l)
                 content
             } else {
-                Spacer()
+                guest
             }
         }
         .sheet(isPresented: $showLogin) { QRLoginView() }
-        .onChange(of: account.sessionVersion) { feeds = MineFeedsState() }
+        .sheet(isPresented: $showInbox) {
+            InboxView(onOpen: { item in
+                showInbox = false
+                onSelect(item)
+            }, onClose: { showInbox = false })
+        }
+        .confirmationDialog("退出当前哔哩哔哩账号？", isPresented: $confirmExit) {
+            Button("退出登录", role: .destructive) { Task { await account.logout() } }
+        } message: { Text("将关闭当前哔哩哔哩播放，保留下载、书签和本机记录。") }
+        .onChange(of: account.sessionVersion) {
+            showInbox = false
+            confirmExit = false
+            feeds = MineFeedsState()
+        }
+    }
+
+    @ViewBuilder
+    private var accountNotice: some View {
+        if let message = account.message {
+            HStack(spacing: TwinSpacing.s) {
+                Label(message, systemImage: "exclamationmark.circle")
+                    .font(TwinFont.small).foregroundStyle(.secondary)
+                Button(account.needsRemoval ? "重试移除" : "重试") { account.retry() }
+            }
+            .padding(.horizontal, TwinSpacing.l)
+            .padding(.vertical, TwinSpacing.s)
+        }
+    }
+
+    private var guest: some View {
+        VStack(spacing: TwinSpacing.l) {
+            Image(systemName: "person.crop.circle")
+                .font(.system(size: 48, weight: .light))
+                .foregroundStyle(TwinTheme.bilibili)
+                .frame(width: 88, height: 88)
+                .twinTintedGlass(in: Circle(), accent: TwinTheme.bilibili)
+                .accessibilityHidden(true)
+            VStack(spacing: TwinSpacing.s) {
+                Text("我的哔哩哔哩").font(TwinFont.pageTitle)
+                Text("登录后查看历史记录、收藏夹、追番和稍后再看。")
+                    .font(TwinFont.body).foregroundStyle(.secondary).multilineTextAlignment(.center)
+            }
+            if account.isRestoring {
+                ProgressView("正在恢复登录…")
+            } else {
+                Button { showLogin = true } label: {
+                    Label("扫码登录", systemImage: "qrcode.viewfinder")
+                        .font(TwinFont.tab).padding(.horizontal, TwinSpacing.xl).padding(.vertical, TwinSpacing.sPlus)
+                        .twinCapsule(.filled(TwinTheme.bilibili)).foregroundStyle(.white)
+                }
+                .buttonStyle(.twinPress)
+                accountNotice
+            }
+            Text("使用哔哩哔哩手机客户端扫码，登录信息保存在本机钥匙串。")
+                .font(TwinFont.small).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        }
+        .padding(TwinSpacing.xl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     @ViewBuilder
@@ -70,24 +130,13 @@ struct MineTabView: View {
                     }
                 }
                 Spacer()
-                Button("退出登录") { Task { await account.logout() } }
-            } else if account.isLoggedIn {
-                Text(tr("wiliwili/mine/login/check")).foregroundStyle(TwinTheme.fontGrey)
-                Spacer()
             } else {
-                Button {
-                    showLogin = true
-                } label: {
-                    Text(tr("wiliwili/mine/login/click"))
-                        .font(.system(size: TwinFont.Size.large, weight: .medium))
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, TwinSpacing.s)
-                        .twinCapsule(.filled(TwinTheme.bilibili))
-                        .foregroundStyle(.white)
-                }
-                .buttonStyle(.twinPress)
+                if account.message == nil { ProgressView().controlSize(.small) }
+                Text(account.message == nil ? "正在读取个人资料…" : "已登录哔哩哔哩").font(TwinFont.sectionTitle)
                 Spacer()
             }
+            Button { showInbox = true } label: { Label("互动消息", systemImage: "bell") }
+            Button("退出登录…") { confirmExit = true }
         }
     }
 
@@ -261,7 +310,7 @@ struct QRLoginView: View {
         case .confirming: tr("wiliwili/mine/login/need_confirm")
         case .expired: tr("wiliwili/mine/login/qr_not_available")
         case .success: tr("wiliwili/mine/login/success")
-        case .failed: tr("wiliwili/mine/login/network_error")
+        case .failed: "未能完成登录"
         }
     }
 

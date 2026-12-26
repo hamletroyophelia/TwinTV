@@ -11,14 +11,15 @@ enum NowPlaying {
         let pause: @MainActor () -> Void
         let togglePlayPause: @MainActor () -> Void
         let seek: @MainActor (Double) -> Void
+        let next: (@MainActor () -> Void)?
     }
 
     private static var configured = false
     /// 当前响应媒体键的控制器（B 站或 YouTube）。
     private(set) static var current: Controller?
-    static var onNext: (() -> Void)?
 
-    static func update(player: AVPlayer, title: String, artist: String, duration: Double) {
+    static func update(player: AVPlayer, title: String, artist: String, duration: Double,
+                       next: (@MainActor () -> Void)? = nil) {
         let elapsed = player.currentTime().seconds
         update(
             owner: player,
@@ -31,11 +32,15 @@ enum NowPlaying {
             pause: { [weak player] in player?.pause() },
             togglePlayPause: { [weak player] in
                 guard let player else { return }
-                if player.rate > 0 { player.pause() } else { player.play() }
+                if PlaybackControlsModel.shouldPause(status: player.timeControlStatus, rate: player.rate) {
+                    player.pause()
+                } else { player.play() }
             },
             seek: { [weak player] position in
+                guard position.isFinite, position >= 0 else { return }
+                player?.currentItem?.cancelPendingSeeks()
                 player?.seek(to: CMTime(seconds: position, preferredTimescale: 600))
-            }
+            }, next: next
         )
     }
 
@@ -49,7 +54,8 @@ enum NowPlaying {
         play: @escaping @MainActor () -> Void,
         pause: @escaping @MainActor () -> Void,
         togglePlayPause: @escaping @MainActor () -> Void,
-        seek: @escaping @MainActor (Double) -> Void
+        seek: @escaping @MainActor (Double) -> Void,
+        next: (@MainActor () -> Void)? = nil
     ) {
         configureCommands()
         current = Controller(
@@ -57,7 +63,8 @@ enum NowPlaying {
             play: play,
             pause: pause,
             togglePlayPause: togglePlayPause,
-            seek: seek
+            seek: seek,
+            next: next
         )
         MPNowPlayingInfoCenter.default().nowPlayingInfo = [
             MPMediaItemPropertyTitle: title,
@@ -86,25 +93,25 @@ enum NowPlaying {
         configured = true
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.addTarget { _ in
-            MainActor.assumeIsolated { current?.play() }
+            Task { @MainActor in current?.play() }
             return .success
         }
         center.pauseCommand.addTarget { _ in
-            MainActor.assumeIsolated { current?.pause() }
+            Task { @MainActor in current?.pause() }
             return .success
         }
         center.togglePlayPauseCommand.addTarget { _ in
-            MainActor.assumeIsolated { current?.togglePlayPause() }
+            Task { @MainActor in current?.togglePlayPause() }
             return .success
         }
         center.nextTrackCommand.addTarget { _ in
-            MainActor.assumeIsolated { onNext?() }
+            Task { @MainActor in current?.next?() }
             return .success
         }
         center.changePlaybackPositionCommand.addTarget { event in
             guard let event = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let position = event.positionTime
-            MainActor.assumeIsolated { current?.seek(position) }
+            Task { @MainActor in current?.seek(position) }
             return .success
         }
     }

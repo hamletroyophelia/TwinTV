@@ -6,6 +6,7 @@ import Foundation
 struct SearchItem: Decodable, Sendable, Hashable {
     var type = ""
     var bvid = ""
+    var mid: UInt64 = 0
     var seasonID: UInt64 = 0
     /// 带 `<em class="keyword">` 高亮标记，显示前去掉。
     var title = ""
@@ -25,7 +26,7 @@ struct SearchItem: Decodable, Sendable, Hashable {
     var isAd = false
 
     enum CodingKeys: String, CodingKey {
-        case type, bvid, season_id, title, author, pic, cover, play, video_review, danmaku, like, favorites, favorite,
+        case type, bvid, mid, season_id, title, author, pic, cover, play, video_review, danmaku, like, favorites, favorite,
             pubdate, duration, index_show, season_type_name, styles, media_score, is_ad
     }
     enum ScoreKeys: String, CodingKey { case score }
@@ -33,6 +34,7 @@ struct SearchItem: Decodable, Sendable, Hashable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         type = c.string(.type)
         bvid = c.string(.bvid)
+        mid = c.uint64(.mid)
         seasonID = c.uint64(.season_id)
         title = c.string(.title)
         author = c.string(.author)
@@ -63,9 +65,8 @@ struct SearchItem: Decodable, Sendable, Hashable {
 
     /// "mm:ss" 或 "h:mm:ss" → 统一成 wiliwili 的 sec2Time 格式。
     var durationText: String {
-        let parts = duration.split(separator: ":").compactMap { Int($0) }
-        guard !parts.isEmpty else { return duration }
-        return TwinFormat.sec2Time(parts.reduce(0) { $0 * 60 + $1 })
+        guard let seconds = VideoCardItem.seconds(duration) else { return duration }
+        return TwinFormat.sec2Time(seconds)
     }
 }
 
@@ -271,6 +272,7 @@ extension VideoCardItem {
                 isAd: s.isAd)
             durationSeconds = Self.seconds(s.durationText)
             authorName = s.author
+            ownerID = s.mid
             viewCountRaw = s.play
             danmakuCountRaw = s.danmaku
             pubdate = s.pubdate

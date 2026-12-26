@@ -100,16 +100,14 @@ struct VideoBookmarksSection: View {
             }
         }
         .padding(.top, 2)
-        .onReceive(NotificationCenter.default.publisher(for: .twinAddBookmark)) { _ in
-            addNow()
-        }
+        .onChange(of: videoKey) { draftNote = ""; adding = false }
     }
 
     private func addNow() {
         let t = currentTime()
-        let bm = store.add(videoKey: videoKey, title: videoTitle, timeSeconds: t, note: draftNote)
+        let notice = store.mark(key: videoKey, title: videoTitle, time: t, note: draftNote)
         draftNote = ""
         adding = false
-        onNotice?("已记录书签 \(TwinFormat.sec2Time(Int(bm.timeSeconds)))")
+        onNotice?(notice)
     }
 }

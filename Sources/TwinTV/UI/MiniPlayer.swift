@@ -7,6 +7,7 @@ import SwiftUI
 enum MiniPlayerMetrics {
     static let width: CGFloat = 360
     static let height: CGFloat = 202
+    static let youtubeBar: CGFloat = 34
     static let margin: CGFloat = 20
 
     static var size: CGSize { CGSize(width: width, height: height) }
@@ -97,6 +98,7 @@ extension EnvironmentValues {
 struct MiniPlayerOverlayLayout: Layout {
     var active: Bool
     var offset: CGSize
+    var accessoryHeight: CGFloat = 0
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
         CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
@@ -109,9 +111,9 @@ struct MiniPlayerOverlayLayout: Layout {
                 in: bounds.size,
                 origin: MiniPlayerMetrics.origin(in: bounds.size, offset: offset))
             child.place(
-                at: CGPoint(x: bounds.minX + pos.x, y: bounds.minY + pos.y),
+                at: CGPoint(x: bounds.minX + pos.x, y: bounds.minY + max(MiniPlayerMetrics.margin, pos.y - accessoryHeight)),
                 anchor: .topLeading,
-                proposal: ProposedViewSize(width: MiniPlayerMetrics.width, height: MiniPlayerMetrics.height))
+                proposal: ProposedViewSize(width: MiniPlayerMetrics.width, height: MiniPlayerMetrics.height + accessoryHeight))
         } else {
             child.place(
                 at: bounds.origin,

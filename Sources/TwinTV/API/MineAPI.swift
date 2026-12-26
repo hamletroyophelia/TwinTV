@@ -46,7 +46,7 @@ struct HistoryItem: Decodable, Sendable, Hashable {
 }
 
 /// 对应 `HistoryVideoListCursor`：历史记录按游标翻页。
-struct HistoryCursor: Decodable, Sendable {
+struct HistoryCursor: Decodable, Sendable, Equatable {
     var max = 0
     var viewAt = 0
     var business = ""

@@ -10,6 +10,7 @@ struct DynamicTabView: View {
 
     let onSelect: (VideoCardItem) -> Void
     @State private var account = AccountModel.shared
+    @State private var showLogin = false
     @State private var ups: [DynamicUp] = []
     @State private var selected: UInt64?
     @State private var kind: FeedKind = .video
@@ -57,11 +58,35 @@ struct DynamicTabView: View {
                     .id(ObjectIdentifier(postFeed))
                 }
             } else {
-                VStack(spacing: TwinSpacing.sPlus) {
-                    Text(tr("wiliwili/home/common/no_login")).foregroundStyle(TwinTheme.fontGrey)
-                    Text("在“我的”页面扫码登录后查看关注的动态与图文帖子").font(.callout).foregroundStyle(TwinTheme.fontGrey)
+                VStack(spacing: TwinSpacing.l) {
+                    Image(systemName: "rectangle.stack.badge.play.fill")
+                        .font(.system(size: 39)).foregroundStyle(TwinTheme.bilibili)
+                        .frame(width: 88, height: 88)
+                        .twinTintedGlass(in: Circle(), accent: TwinTheme.bilibili)
+                        .accessibilityHidden(true)
+                    VStack(spacing: TwinSpacing.s) {
+                        Text("关注动态").font(TwinFont.pageTitle)
+                        Text("登录哔哩哔哩，查看关注的 UP 主发布的视频和图文。")
+                            .font(TwinFont.body).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    }
+                    if account.isRestoring {
+                        ProgressView("正在恢复登录…")
+                    } else {
+                        Button { showLogin = true } label: {
+                            Label("扫码登录", systemImage: "qrcode.viewfinder")
+                                .font(TwinFont.tab).padding(.horizontal, TwinSpacing.xl).padding(.vertical, TwinSpacing.sPlus)
+                                .twinCapsule(.filled(TwinTheme.bilibili)).foregroundStyle(.white)
+                        }
+                        .buttonStyle(.twinPress)
+                        if let notice = account.message {
+                            Text(notice).font(TwinFont.small).foregroundStyle(.secondary)
+                            Button("重试", action: account.retry)
+                        }
+                    }
                 }
+                .padding(TwinSpacing.xl)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .sheet(isPresented: $showLogin) { QRLoginView() }
             }
         }
         .task(id: account.sessionVersion) {

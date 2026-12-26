@@ -63,7 +63,7 @@ struct SpaceProfile: Decodable, Sendable, Hashable {
     }
 }
 
-/// APP 接口的一条投稿。
+/// UP 主投稿，支持时间线和播放量排行两种公开响应。
 struct SpaceArchive: Decodable, Sendable, Hashable {
     var aid = ""
     var bvid = ""
@@ -75,17 +75,37 @@ struct SpaceArchive: Decodable, Sendable, Hashable {
     var ctime = 0
     var author = ""
 
-    enum CodingKeys: String, CodingKey { case param, bvid, title, cover, duration, play, danmaku, ctime, author }
+    init(video: DynamicVideo) {
+        bvid = video.bvid
+        title = video.title
+        cover = video.pic
+        duration = video.duration
+        play = video.stat.view
+        danmaku = video.stat.danmaku
+        ctime = video.pubdate
+        author = video.owner.name
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case param, bvid, title, cover, duration, play, danmaku, ctime, author
+        case aid, pic, video_review, length, created
+    }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        aid = c.string(.param)
+        aid = c.contains(.aid) ? String(c.uint64(.aid)) : c.string(.param)
         bvid = c.string(.bvid)
         title = c.string(.title)
-        cover = c.string(.cover)
+        cover = c.contains(.pic) ? c.string(.pic) : c.string(.cover)
         duration = c.int(.duration)
+        if duration == 0 {
+            let parts = c.string(.length).split(separator: ":").compactMap { Int($0) }
+            if parts.count <= 3, parts.allSatisfy({ (0...9999).contains($0) }) {
+                duration = parts.reduce(0) { $0 * 60 + $1 }
+            }
+        }
         play = c.int(.play)
-        danmaku = c.int(.danmaku)
-        ctime = c.int(.ctime)
+        danmaku = c.contains(.video_review) ? c.int(.video_review) : c.int(.danmaku)
+        ctime = c.contains(.created) ? c.int(.created) : c.int(.ctime)
         author = c.string(.author)
     }
 }
@@ -93,11 +113,24 @@ struct SpaceArchive: Decodable, Sendable, Hashable {
 struct SpaceArchivePage: Decodable, Sendable {
     var items: [SpaceArchive] = []
     var hasNext = false
-    enum CodingKeys: String, CodingKey { case item, has_next }
+    init(items: [SpaceArchive], hasNext: Bool) {
+        self.items = items
+        self.hasNext = hasNext
+    }
+    enum CodingKeys: String, CodingKey { case item, has_next, page, list }
+    enum ListKeys: String, CodingKey { case vlist }
+    enum PageKeys: String, CodingKey { case pn, ps, count }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        items = c.list(.item)
-        hasNext = c.bool(.has_next)
+        if c.contains(.list) {
+            let list = try c.nestedContainer(keyedBy: ListKeys.self, forKey: .list)
+            items = list.list(.vlist)
+            let page = try c.nestedContainer(keyedBy: PageKeys.self, forKey: .page)
+            hasNext = !items.isEmpty && Double(page.int(.pn)) * Double(page.int(.ps)) < Double(page.int(.count))
+        } else {
+            items = c.list(.item)
+            hasNext = c.bool(.has_next)
+        }
     }
 }
 
@@ -279,7 +312,7 @@ struct SpacePlaylistArchivePage: Decodable, Sendable {
 
 extension BiliAPI {
     static let userCard = apiBase + "/x/web-interface/card"
-    static let spaceArchiveCursor = "https://app.bilibili.com/x/v2/space/archive/cursor"
+    static let spaceArchiveSearch = apiBase + "/x/space/wbi/arc/search"
     static let spaceSeasonsSeriesList = apiBase + "/x/polymer/web-space/seasons_series_list"
     static let spaceSeasonArchives = apiBase + "/x/polymer/web-space/seasons_archives_list"
     static let spaceSeriesArchives = apiBase + "/x/series/archives"
@@ -290,17 +323,35 @@ extension BiliAPI {
         var title: String { self == .pubdate ? "最新发布" : "最多播放" }
     }
 
-    static func getSpaceProfile(mid: UInt64) async throws -> SpaceProfile {
-        try await BiliHTTP.shared.getResult(userCard, [("mid", String(mid)), ("photo", "true")])
+    static let spaceProfileCacheTTL: TimeInterval = 90
+    static let spacePlaylistCacheTTL: TimeInterval = 120
+
+    /// 失效 UP 主空间名片与播单的只读元数据缓存。
+    static func invalidateSpaceMetadataCache() async {
+        await BiliHTTP.shared.invalidateCache(prefix: userCard)
+        await BiliHTTP.shared.invalidateCache(prefix: spaceSeasonsSeriesList)
+        await BiliHTTP.shared.invalidateCache(prefix: spaceSeasonArchives)
+        await BiliHTTP.shared.invalidateCache(prefix: spaceSeriesArchives)
     }
 
-    /// 按排序取投稿；`aid` 为上一页最后一条的 aid（第一页为空）。
-    static func getSpaceArchives(mid: UInt64, order: SpaceOrder, aid: String, ps: Int = 30) async throws
+    static func getSpaceProfile(mid: UInt64, bypassCache: Bool = false) async throws -> SpaceProfile {
+        try await BiliHTTP.shared.getResult(
+            userCard,
+            [("mid", String(mid)), ("photo", "true")],
+            cacheTTL: bypassCache ? nil : spaceProfileCacheTTL
+        )
+    }
+
+    static func getSpaceArchives(mid: UInt64, order: SpaceOrder, page: Int = 1, ps: Int = 30) async throws
         -> SpaceArchivePage
     {
-        var params = [("vmid", String(mid)), ("order", order.rawValue), ("ps", String(ps))]
-        if !aid.isEmpty { params.append(("aid", aid)) }
-        return try await BiliHTTP.shared.getResult(spaceArchiveCursor, BiliHTTP.signParameters(params))
+        if order == .pubdate {
+            let entries = try await getUserVideos(mid: mid, pn: page, ps: ps)
+            return SpaceArchivePage(items: entries.map(SpaceArchive.init(video:)), hasNext: entries.count == ps)
+        }
+        return try await BiliHTTP.shared.getResultWithWbi(
+            spaceArchiveSearch, [("mid", String(mid)), ("order", order.rawValue), ("ps", String(ps)), ("pn", String(page))],
+            headers: BiliHTTP.browserHeaders(referer: "https://space.bilibili.com/\(mid)"))
     }
 
     /// 在某个 UP 主的投稿里按关键词搜索。
@@ -316,17 +367,29 @@ extension BiliAPI {
     }
 
     /// UP 主的合集与视频列表（播单）。
-    static func getSpacePlaylists(mid: UInt64, page: Int = 1, pageSize: Int = 20) async throws -> SpacePlaylistPage {
+    static func getSpacePlaylists(
+        mid: UInt64,
+        page: Int = 1,
+        pageSize: Int = 20,
+        bypassCache: Bool = false
+    ) async throws -> SpacePlaylistPage {
         try await BiliHTTP.shared.getResult(
             spaceSeasonsSeriesList,
-            [("mid", String(mid)), ("page_num", String(page)), ("page_size", String(pageSize))]
+            [("mid", String(mid)), ("page_num", String(page)), ("page_size", String(pageSize))],
+            cacheTTL: bypassCache ? nil : spacePlaylistCacheTTL
         )
     }
 
     /// 读取单个合集或视频列表内的投稿分页。
-    static func getSpacePlaylistArchives(playlist: SpacePlaylist, page: Int = 1, pageSize: Int = 30) async throws
+    static func getSpacePlaylistArchives(
+        playlist: SpacePlaylist,
+        page: Int = 1,
+        pageSize: Int = 30,
+        bypassCache: Bool = false
+    ) async throws
         -> SpacePlaylistArchivePage
     {
+        let ttl: TimeInterval? = bypassCache ? nil : spacePlaylistCacheTTL
         switch playlist.kind {
         case .season:
             return try await BiliHTTP.shared.getResult(
@@ -337,7 +400,8 @@ extension BiliAPI {
                     ("sort_reverse", "false"),
                     ("page_num", String(page)),
                     ("page_size", String(pageSize)),
-                ]
+                ],
+                cacheTTL: ttl
             )
         case .series:
             return try await BiliHTTP.shared.getResult(
@@ -349,15 +413,11 @@ extension BiliAPI {
                     ("sort", "desc"),
                     ("pn", String(page)),
                     ("ps", String(pageSize)),
-                ]
+                ],
+                cacheTTL: ttl
             )
         }
     }
-}
-
-private actor AidCursor {
-    var aid = ""
-    func set(_ a: String) { aid = a }
 }
 
 extension VideoCardItem {
@@ -392,12 +452,9 @@ extension FeedPresenter {
                     noMore: list.isEmpty)
             }
         }
-        let cursor = AidCursor()
         return FeedPresenter(unfiltered: true) { page, _ in
-            if page == 1 { await cursor.set("") }
-            let result = try await BiliAPI.getSpaceArchives(mid: mid, order: order, aid: await cursor.aid)
+            let result = try await BiliAPI.getSpaceArchives(mid: mid, order: order, page: page)
             let videos = result.items.filter { !$0.bvid.isEmpty }
-            await cursor.set(result.items.last?.aid ?? "")
             return FeedPage(
                 items: videos.enumerated().map { VideoCardItem(space: $0.element, index: page * 1000 + $0.offset) },
                 noMore: !result.hasNext || result.items.isEmpty)
@@ -406,14 +463,6 @@ extension FeedPresenter {
 
     /// UP 主单个播单（合集 / 视频列表）内的投稿分页。
     static func spacePlaylist(_ playlist: SpacePlaylist) -> FeedPresenter {
-        FeedPresenter(unfiltered: true) { page, _ in
-            let result = try await BiliAPI.getSpacePlaylistArchives(playlist: playlist, page: page)
-            let videos = result.items.filter { !$0.bvid.isEmpty }
-            return FeedPage(
-                items: videos.enumerated().map {
-                    VideoCardItem(playlistArchive: $0.element, index: page * 1000 + $0.offset)
-                },
-                noMore: !result.hasNext || result.items.isEmpty)
-        }
+        .playlist(.bilibili(playlist))
     }
 }

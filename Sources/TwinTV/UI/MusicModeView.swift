@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 跨平台音乐模式视图（B 站与 YouTube 共用）：
+/// 哔哩哔哩音乐模式：
 /// 左侧为封面、播放进度与音频控制，右侧为实时滚动同步双语歌词（支持点击跳转、微调偏移、在线搜词与导入本地 LRC）。
 struct MusicModeView: View {
     let title: String
@@ -16,7 +16,6 @@ struct MusicModeView: View {
     let volume: Double
     let isMuted: Bool
     let subtitleTracks: [SubtitleTrack]
-    let externalBilingualDoc: LyricsDocument?
     let audioOnly: Bool?
     let onTogglePlay: () -> Void
     let onSeek: (Double) -> Void
@@ -29,6 +28,10 @@ struct MusicModeView: View {
 
     @State private var document = LyricsDocument()
     @State private var loadingLyrics = false
+    @State private var manualChoice = false
+    @State private var searchTask: Task<Void, Never>?
+    @State private var selectionTask: Task<Void, Never>?
+    @State private var searched = false
     @State private var displayMode: LyricDisplayMode = .bilingual
     @State private var timeOffset: Double = 0
     @State private var showSearch = false
@@ -63,8 +66,19 @@ struct MusicModeView: View {
         }
         .foregroundStyle(.white)
         .environment(\.colorScheme, .dark)
-        .task(id: "\(title)|\(subtitleTracks.count)|\(externalBilingualDoc?.lines.count ?? 0)") {
+        .task(id: "\(title)|\(artist)|\(subtitleTracks.count)|\(manualChoice)") {
+            guard !manualChoice else { return }
             await loadBestLyrics()
+        }
+        .onChange(of: searchQuery) {
+            searchTask?.cancel()
+            searchHits = []
+            searching = false
+            searched = false
+        }
+        .onDisappear {
+            searchTask?.cancel()
+            selectionTask?.cancel()
         }
     }
 
@@ -285,6 +299,7 @@ struct MusicModeView: View {
 
     private var rightLyricsColumn: some View {
         let panelShape = RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous)
+        let currentActiveIndex = activeIndex
         return VStack(alignment: .leading, spacing: TwinSpacing.m) {
             lyricsToolbar
             if loadingLyrics {
@@ -322,7 +337,7 @@ struct MusicModeView: View {
                         LazyVStack(alignment: .leading, spacing: TwinSpacing.mPlus) {
                             Spacer().frame(height: 110)
                             ForEach(Array(document.lines.enumerated()), id: \.element.id) { index, line in
-                                lyricRow(line, index: index, proxy: proxy)
+                                lyricRow(line, index: index, activeIndex: currentActiveIndex, proxy: proxy)
                                     .id(index)
                             }
                             Spacer().frame(height: 160)
@@ -360,7 +375,7 @@ struct MusicModeView: View {
                             break
                         }
                     }
-                    .onChange(of: activeIndex) { _, idx in
+                    .onChange(of: currentActiveIndex) { _, idx in
                         guard let idx, !isHoveringLyrics, Date() >= autoScrollPausedUntil else { return }
                         withAnimation(TwinMotion.reduced ? TwinMotion.fade : TwinMotion.lyricSpring) {
                             proxy.scrollTo(idx, anchor: .center)
@@ -469,7 +484,7 @@ struct MusicModeView: View {
         return min(1.0, max(0.0, elapsed / max(0.25, end - start)))
     }
 
-    private func lyricRow(_ line: LyricLine, index: Int, proxy: ScrollViewProxy) -> some View {
+    private func lyricRow(_ line: LyricLine, index: Int, activeIndex: Int?, proxy: ScrollViewProxy) -> some View {
         let isActive = activeIndex == index
         let isHovered = hoveredLineIndex == index
 
@@ -622,7 +637,7 @@ struct MusicModeView: View {
             if searching {
                 ProgressView().frame(maxWidth: .infinity).padding(TwinSpacing.m)
             } else if searchHits.isEmpty {
-                Text("输入关键词搜索 LRCLIB 同步歌词").font(TwinFont.small).foregroundStyle(.secondary)
+                Text(searched ? "暂无结果，请检查网络或更换关键词。" : "输入关键词搜索同步歌词").font(TwinFont.small).foregroundStyle(.secondary)
                     .padding(.vertical, TwinSpacing.s)
             } else {
                 ScrollView {
@@ -630,9 +645,13 @@ struct MusicModeView: View {
                         ForEach(searchHits.prefix(12)) { hit in
                             Button {
                                 showSearch = false
+                                manualChoice = true
+                                selectionTask?.cancel()
                                 loadingLyrics = true
-                                Task {
-                                    document = await LyricsService.resolveLyrics(for: hit)
+                                selectionTask = Task {
+                                    let result = await LyricsService.resolveLyrics(for: hit)
+                                    guard !Task.isCancelled else { return }
+                                    document = result
                                     timeOffset = 0
                                     loadingLyrics = false
                                 }
@@ -664,32 +683,32 @@ struct MusicModeView: View {
     }
 
     private func performSearch() {
-        let q = searchQuery
+        searchTask?.cancel()
+        let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
         searching = true
-        Task {
+        searchTask = Task {
             let hits = await LyricsService.searchOnline(query: q)
+            guard !Task.isCancelled else { return }
             searchHits = hits
             searching = false
+            searched = true
         }
     }
 
     private func loadBestLyrics() async {
-        // 1. 优先使用外部已拉取的 YouTube 双语字幕
-        if let ext = externalBilingualDoc, !ext.isEmpty {
-            document = ext
-            return
-        }
-        // 2. 其次使用 B 站视频自带 CC / 双语字幕
+        loadingLyrics = false
+        document = LyricsDocument()
+        timeOffset = 0
         if let fromSubs = LyricsDocument.fromSubtitleTracks(subtitleTracks, title: title, artist: artist), !fromSubs.isEmpty {
             document = fromSubs
             return
         }
-        // 3. 回退在线匹配 LRCLIB 同步歌词
         guard !title.isEmpty else { return }
         loadingLyrics = true
-        if let online = await LyricsService.fetchOnline(title: title, artist: artist, duration: duration > 0 ? duration : nil) {
-            document = online
-        }
+        let online = await LyricsService.fetchOnline(title: title, artist: artist, duration: duration > 0 ? duration : nil)
+        guard !Task.isCancelled, !manualChoice else { return }
+        if let online { document = online }
         loadingLyrics = false
     }
 
@@ -701,6 +720,9 @@ struct MusicModeView: View {
         guard panel.runModal() == .OK, let url = panel.url,
               let text = try? String(contentsOf: url, encoding: .utf8)
         else { return }
+        selectionTask?.cancel()
+        loadingLyrics = false
+        manualChoice = true
         document = LyricsDocument.parseLRC(text, title: title, artist: artist, source: .imported)
         timeOffset = 0
     }

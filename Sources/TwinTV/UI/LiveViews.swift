@@ -80,9 +80,14 @@ final class LivePlayerModel {
     private(set) var messages: [LiveDanmakuMessage] = []
     weak var overlay: DanmakuOverlayView?
 
+    typealias FetchRoom = @Sendable (Int, Int) async throws -> LivePlayInfo
+    @ObservationIgnored private let fetchRoom: FetchRoom
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
+    @ObservationIgnored private var endObservers: [NSObjectProtocol] = []
+    private(set) var loading = false
+    private var wantsPlay = true
+    private var hasConnected = false
     private var server: LoopbackServer?
-    /// 最近一次线路失败的原因（全部失败时显示出来）。
-    private var lastError: String?
     private let danmaku = LiveDanmakuClient()
     private var itemObservation: NSKeyValueObservation?
     private var statusObservation: NSKeyValueObservation?
@@ -103,75 +108,93 @@ final class LivePlayerModel {
     /// 侧栏保留的弹幕条数。
     private static let messageLimit = 200
 
-    init(roomID: Int) {
+    init(roomID: Int, fetch: @escaping FetchRoom = { try await BiliAPI.getRoomPlayInfo(roomID: $0, qn: $1) }) {
+        self.fetchRoom = fetch
         self.roomID = roomID
         player.preventsDisplaySleepDuringVideoPlayback = true
         player.automaticallyWaitsToMinimizeStalling = true
         player.defaultRate = 1
         danmaku.onMessage = { [weak self] msg in self?.receive(msg) }
         statusObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, _ in
-            let playing = player.timeControlStatus == .playing
             Task { @MainActor in
                 guard let self else { return }
-                PlaybackCenter.shared.setPlaying(playing, owner: self)
+                let state = self.player.timeControlStatus
+                if self.player.currentItem?.status == .readyToPlay {
+                    self.wantsPlay = state != .paused
+                }
+                PlaybackCenter.shared.setPlaying(state == .playing, owner: self)
             }
         }
     }
 
-    func load(qn: Int = 10000) {
+    func load(qn: Int = 10000, resume: Bool? = nil) {
+        if let resume { wantsPlay = resume }
+        else if player.currentItem != nil {
+            wantsPlay = PlaybackControlsModel.shouldPause(status: player.timeControlStatus, rate: player.rate)
+        }
         generation &+= 1
         let token = generation
+        loadTask?.cancel()
+        loading = true
         status = "加载中…"
-        Task {
+        loadTask = Task { [weak self, roomID, fetchRoom] in
             do {
-                let info = try await BiliAPI.getRoomPlayInfo(roomID: roomID, qn: qn)
-                guard token == generation else { return }
+                let info = try await fetchRoom(roomID, qn)
+                guard let self, token == self.generation, !Task.isCancelled else { return }
                 guard info.liveStatus == 1 else {
-                    status = "主播还没有开播"
+                    self.endStream(self.hasConnected ? "直播已结束" : "主播还没有开播")
                     return
                 }
                 let candidates = info.hlsCandidates()
                 guard let first = candidates.first else {
-                    status = "这个直播间没有可用的官方 HLS 线路（只有 FLV 或 PCDN 节点）"
+                    self.endStream("这个直播间目前没有可播放的官方 HLS 线路。")
                     return
                 }
-                currentQn = first.currentQn
-                qualities = first.acceptQn.map { ($0, info.qnNames[$0] ?? "\($0)") }
-                // 依次尝试：每种流（格式 × 编码）的每个 CDN 主机。
-                let urls = candidates.flatMap(\.urls)
-                lastError = nil
-                try await play(urls: urls, index: 0, token: token)
+                self.currentQn = first.currentQn
+                self.qualities = first.acceptQn.map { ($0, info.qnNames[$0] ?? "\($0)") }
+                try await self.play(urls: candidates.flatMap(\.urls), index: 0, token: token)
             } catch {
-                status = (error as? BiliError)?.message ?? error.localizedDescription
+                guard let self, token == self.generation, !Task.isCancelled else { return }
+                // This generation has retired the old item's observers. Retire its sound and socket too.
+                self.endStream(error.isCancellation ? "加载已取消" : error.twinUserMessage)
             }
         }
-        if messages.isEmpty { danmaku.start(roomID: roomID) }
     }
+
+    func retry() { load(qn: currentQn == 0 ? 10000 : currentQn, resume: true) }
 
     /// 用第 index 个 CDN 主机起播；item 失败时换下一个。
     private func play(urls: [URL], index: Int, token: UInt64) async throws {
+        guard token == generation, !Task.isCancelled else { return }
         guard index < urls.count else {
-            status = "所有线路都无法播放" + (lastError.map { "（\($0)）" } ?? "")
+            endStream("所有线路都无法播放，请稍后重试。")
             return
         }
         let url = urls[index]
-        guard let host = url.host, let scheme = url.scheme else { return }
-        server?.stop()
+        guard let host = url.host, let scheme = url.scheme, ["http", "https"].contains(scheme) else {
+            try await play(urls: urls, index: index + 1, token: token)
+            return
+        }
         let server = LoopbackServer(
             playlists: [:], tracks: [:],
             upstreamHeaders: PlaybackSession.cdnHeaders(referer: "https://live.bilibili.com/\(roomID)"),
             origin: URL(string: "\(scheme)://\(host)"))
         let port = try await server.start()
-        guard token == generation else {
+        guard token == generation, !Task.isCancelled else {
             server.stop()
             return
         }
-        self.server = server
-        var local = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+        guard var local = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            server.stop()
+            throw URLError(.badURL)
+        }
         local.scheme = "http"
         local.host = "127.0.0.1"
         local.port = Int(port)
-        let item = AVPlayerItem(url: local.url!)
+        guard let address = local.url else { server.stop(); throw URLError(.badURL) }
+        let item = AVPlayerItem(url: address)
+        let previous = self.server
+        self.server = server
         // 关掉“缓冲完就 seek 回原来的直播偏移”。那个行为就是卡一下、再往前跳一下。
         // 偏移只决定起播位置：停在直播点后面几秒，这段缓冲用来扛转发和抖动。
         item.automaticallyPreservesTimeOffsetFromLive = false
@@ -180,22 +203,44 @@ final class LivePlayerModel {
         item.canUseNetworkResourcesForLiveStreamingWhilePaused = true
         itemObservation = item.observe(\.status) { [weak self] item, _ in
             Task { @MainActor in
-                guard let self, token == self.generation else { return }
+                guard let self, token == self.generation, self.player.currentItem === item else { return }
                 switch item.status {
-                case .readyToPlay: self.status = ""
+                case .readyToPlay:
+                    self.loading = false
+                    self.status = ""
+                    self.hasConnected = true
                 case .failed:
-                    let detail = item.errorLog()?.events.last.map { "\($0.errorStatusCode) \($0.errorComment ?? "")" }
-                    self.lastError = detail ?? item.error?.localizedDescription
-                    NSLog("TwinTV live: line %d failed: %@ %@", index, url.host ?? "", self.lastError ?? "")
-                    try? await self.play(urls: urls, index: index + 1, token: token)
+                    self.loading = true
+                    self.status = "正在更换直播线路…"
+                    do { try await self.play(urls: urls, index: index + 1, token: token) }
+                    catch {
+                        guard self.generation == token else { return }
+                        self.endStream("直播连接中断，请重试。")
+                    }
                 default: break
                 }
             }
         }
+        removeEndObservers()
+        for (name, message) in [(AVPlayerItem.didPlayToEndTimeNotification, "直播已结束"),
+                                (AVPlayerItem.failedToPlayToEndTimeNotification, "直播连接中断，请重试。")] {
+            endObservers.append(NotificationCenter.default.addObserver(forName: name, object: item, queue: .main) {
+                [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.generation == token, self.player.currentItem === item else { return }
+                    self.endStream(message)
+                }
+            })
+        }
         player.defaultRate = 1
         player.replaceCurrentItem(with: item)
-        PlaybackCenter.shared.claim(owner: self) { [weak self] in self?.close() }
-        player.play()
+        previous?.stop()
+        PlaybackCenter.shared.claim(owner: self, pause: { [weak self] in
+            self?.wantsPlay = false
+            self?.player.pause()
+        }) { [weak self] in self?.close() }
+        if wantsPlay { player.play() } else { player.pause() }
+        if !hasConnected { danmaku.start(roomID: roomID) }
         startLiveSync()
     }
 
@@ -217,10 +262,16 @@ final class LivePlayerModel {
     private func maintainLivePosition() {
         switch player.timeControlStatus {
         case .playing:
+            if status == "直播缓冲时间较长，可重新连接。" { status = "" }
             hasPlayed = true
             waitingSince = nil
         case .waitingToPlayAtSpecifiedRate:
-            if waitingSince == nil { waitingSince = Date() }
+            if let waitingSince {
+                if Date().timeIntervalSince(waitingSince) > 15 {
+                    loading = false
+                    status = "直播缓冲时间较长，可重新连接。"
+                }
+            } else { waitingSince = Date() }
         case .paused:
             waitingSince = nil
             return
@@ -289,15 +340,30 @@ final class LivePlayerModel {
     /// 回到最新：跳到直播点前几秒，留出缓冲。没有可跳范围时重新取流。
     func goLive() {
         guard let range = player.currentItem?.seekableTimeRanges.last?.timeRangeValue, range.duration.seconds > 1 else {
-            load(qn: currentQn == 0 ? 10000 : currentQn)
+            retry()
             return
         }
         seekNearLiveEdge(range)
         player.play()
     }
 
+    private func removeEndObservers() {
+        for observer in endObservers { NotificationCenter.default.removeObserver(observer) }
+        endObservers.removeAll()
+    }
+
+    private func endStream(_ message: String) {
+        close()
+        status = message
+    }
+
     func close() {
         generation &+= 1
+        loadTask?.cancel()
+        loadTask = nil
+        loading = false
+        hasConnected = false
+        removeEndObservers()
         syncTask?.cancel()
         syncTask = nil
         PlaybackCenter.shared.release(owner: self)
@@ -336,7 +402,21 @@ struct LivePlayerView: View {
                     onOverlay: { model.overlay = $0 },
                     onGoLive: { model.goLive() },
                     liveQualityMenu: model.qualities.isEmpty ? nil : AnyView(liveQualityMenu))
-                if !model.status.isEmpty { Text(model.status).foregroundStyle(.white) }
+                if !model.status.isEmpty {
+                    VStack(spacing: TwinSpacing.m) {
+                        if model.loading { ProgressView().controlSize(.large).tint(.white) }
+                        Text(model.status).foregroundStyle(.white).multilineTextAlignment(.center)
+                        if !model.loading {
+                            HStack(spacing: TwinSpacing.m) {
+                                Button("重新连接") { model.retry() }.buttonStyle(.borderedProminent)
+                                if let room = URL(string: "https://live.bilibili.com/\(model.roomID)") {
+                                    Link("在浏览器打开直播间", destination: room)
+                                        .foregroundStyle(.white).underline()
+                                }
+                            }
+                        }
+                    }.padding(TwinSpacing.l)
+                }
             }
             DanmakuComposer(
                 danmakuOn: $danmakuOn, sending: model.sendingDanmaku, placeholder: "发个弹幕，马上出现在画面上"
@@ -596,7 +676,7 @@ struct LiveRecommendations: View {
             parentAreaID: info.parentAreaID, areaID: info.areaID, sort: .online, page: 1)
         async let parent = try? BiliAPI.getAreaRooms(
             parentAreaID: info.parentAreaID, areaID: 0, sort: .online, page: 1)
-        async let archives = try? BiliAPI.getSpaceArchives(mid: info.uid, order: .pubdate, aid: "", ps: 12)
+        async let archives = try? BiliAPI.getSpaceArchives(mid: info.uid, order: .pubdate, ps: 12)
 
         let areaRooms = (await area ?? []).filter { $0.roomID != roomID }.prefix(12)
         sameArea = areaRooms.enumerated().map { VideoCardItem(live: $0.element, index: $0.offset) }

@@ -172,7 +172,7 @@ enum BiliRecPlan {
     /// 直接拉取常看 UP 主的最新投稿（有 mid 时直走空间投稿接口，缺 mid 时降级为按 UP 主名搜索最新）。
     static func creator(mid: UInt64, name: String, label: String) -> RecSource {
         RecSource(label: label, singlePage: true) { _ in
-            let page = try? await BiliAPI.getSpaceArchives(mid: mid, order: .pubdate, aid: "", ps: 16)
+            let page = try? await BiliAPI.getSpaceArchives(mid: mid, order: .pubdate, ps: 16)
             return (page?.items ?? []).filter { !$0.bvid.isEmpty }.enumerated().map {
                 var item = VideoCardItem(space: $0.element, index: $0.offset)
                 item.authorName = name.isEmpty ? $0.element.author : name
@@ -383,7 +383,7 @@ enum YouTubeRecPlan {
         return out
     }
 
-    static func mixer(_ config: RecConfig) -> FeedMixer? {
+    @MainActor static func mixer(_ config: RecConfig) -> FeedMixer? {
         let store = InterestStore.shared
         let watched = Set(store.profile(.youtube).videoIDs).union(YouTubeWatchHistory.ids)
         let boosted = CreatorPreferenceStore.shared.boostedAuthors(.youtube)
@@ -435,7 +435,9 @@ private actor TokenBox {
 
 /// “不感兴趣”的记录（卡片右键）。只存在本机，用来在之后的推荐里少出现相似内容。
 final class RecFeedback: @unchecked Sendable {
-    static let shared = RecFeedback()
+    static let shared = RecFeedback(identities: .shared)
+    private let identities: RecommendationIdentities
+    private let defaults: UserDefaults
 
     struct Entry: Codable, Sendable {
         var platform: RecPlatform
@@ -443,6 +445,7 @@ final class RecFeedback: @unchecked Sendable {
         var author: String
         var title: String
         var time: Double
+        var identity: String? = nil
     }
 
     private static let key = "recommend.feedback"
@@ -450,8 +453,10 @@ final class RecFeedback: @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [Entry]
 
-    private init() {
-        if let data = UserDefaults.standard.data(forKey: Self.key),
+    init(defaults: UserDefaults = .standard, identities: RecommendationIdentities = .init()) {
+        self.identities = identities
+        self.defaults = defaults
+        if let data = defaults.data(forKey: Self.key),
             let list = try? JSONDecoder().decode([Entry].self, from: data)
         {
             entries = list
@@ -461,14 +466,15 @@ final class RecFeedback: @unchecked Sendable {
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(entries) { UserDefaults.standard.set(data, forKey: Self.key) }
+        if let data = try? JSONEncoder().encode(entries) { defaults.set(data, forKey: Self.key) }
     }
 
     func dislike(_ item: VideoCardItem, platform: RecPlatform) {
         lock.lock()
-        entries.removeAll { $0.platform == platform && $0.id == RecTuning.key(item) }
+        let identity = identities.scope(platform)
+        entries.removeAll { $0.platform == platform && $0.identity == identity && $0.id == RecTuning.key(item) }
         entries.append(
-            Entry(platform: platform, id: RecTuning.key(item), author: item.authorName, title: item.title, time: Date().timeIntervalSince1970))
+            Entry(platform: platform, id: RecTuning.key(item), author: item.authorName, title: item.title, time: Date().timeIntervalSince1970, identity: identity))
         if entries.count > Self.limit { entries.removeFirst(entries.count - Self.limit) }
         save()
         lock.unlock()
@@ -478,12 +484,14 @@ final class RecFeedback: @unchecked Sendable {
     func count(_ platform: RecPlatform) -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return entries.filter { $0.platform == platform }.count
+        let identity = identities.scope(platform)
+        return entries.filter { $0.platform == platform && $0.identity == identity }.count
     }
 
-    func clear(_ platform: RecPlatform) {
+    func clear(_ platform: RecPlatform, scope: String? = nil) {
         lock.lock()
-        entries.removeAll { $0.platform == platform }
+        let identity = scope ?? identities.scope(platform)
+        entries.removeAll { $0.platform == platform && $0.identity == identity }
         save()
         lock.unlock()
     }
@@ -491,7 +499,8 @@ final class RecFeedback: @unchecked Sendable {
     /// 给过滤用的快照：点过的视频、作者被点的次数、标题的二元组集合。
     func snapshot(_ platform: RecPlatform) -> (ids: Set<String>, authors: [String: Int], titles: [Set<String>]) {
         lock.lock()
-        let list = entries.filter { $0.platform == platform }
+        let identity = identities.scope(platform)
+        let list = entries.filter { $0.platform == platform && $0.identity == identity }
         lock.unlock()
         var authors: [String: Int] = [:]
         for entry in list where !entry.author.isEmpty { authors[entry.author, default: 0] += 1 }
@@ -560,6 +569,54 @@ enum BiliFeedRanker {
         "百万播放", "点赞飙升", "高赞", "已关注", "万点赞", "热门",
     ]
 
+    /// 单页重排共享的预计算索引：把博主亲和度、作者频次与小写兴趣词从每条 O(M) 扫描降为 O(1) 查表。
+    private struct ScoringContext {
+        let profileIsEmpty: Bool
+        let averageWatchSeconds: Double?
+        let affinityByName: [String: InterestProfile.CreatorAffinity]
+        let maxAffinityScore: Double
+        let authorCountByName: [String: Int]
+        let maxAuthorCount: Int
+        let lowercasedTerms: [(term: String, weight: Double)]
+        let maxTermWeight: Double
+
+        init(profile: InterestProfile) {
+            self.profileIsEmpty = profile.isEmpty
+            self.averageWatchSeconds = profile.averageWatchSeconds
+            if profile.isEmpty {
+                self.affinityByName = [:]
+                self.maxAffinityScore = 1.0
+                self.authorCountByName = [:]
+                self.maxAuthorCount = 1
+                self.lowercasedTerms = []
+                self.maxTermWeight = 1.0
+                return
+            }
+            var affMap: [String: InterestProfile.CreatorAffinity] = [:]
+            affMap.reserveCapacity(profile.creatorAffinities.count)
+            for affinity in profile.creatorAffinities where affMap[affinity.name] == nil {
+                affMap[affinity.name] = affinity
+            }
+            self.affinityByName = affMap
+            self.maxAffinityScore = max(0.001, profile.creatorAffinities.first?.score ?? 1.0)
+
+            var authMap: [String: Int] = [:]
+            authMap.reserveCapacity(profile.authors.count)
+            for author in profile.authors where authMap[author.name] == nil {
+                authMap[author.name] = author.count
+            }
+            self.authorCountByName = authMap
+            self.maxAuthorCount = max(1, profile.authors.first?.count ?? 1)
+
+            let rawTerms = (profile.tags.prefix(12) + profile.categories.prefix(5)).filter { $0.name.count >= 2 }
+            let terms = rawTerms.map { term -> (term: String, weight: Double) in
+                (term.name.lowercased(), term.score > 0 ? term.score : Double(term.count))
+            }
+            self.lowercasedTerms = terms
+            self.maxTermWeight = max(0.001, terms.map(\.weight).max() ?? 1.0)
+        }
+    }
+
     /// 计算单条视频卡片的综合本地得分（越高越靠前），双平台通用。
     static func score(
         _ item: VideoCardItem,
@@ -569,6 +626,26 @@ enum BiliFeedRanker {
         config: Config,
         boostedAuthors: Set<String> = [],
         now: TimeInterval = Date().timeIntervalSince1970
+    ) -> Double {
+        score(
+            item,
+            originalIndex: originalIndex,
+            totalCount: totalCount,
+            context: ScoringContext(profile: profile),
+            config: config,
+            boostedAuthors: boostedAuthors,
+            now: now
+        )
+    }
+
+    private static func score(
+        _ item: VideoCardItem,
+        originalIndex: Int,
+        totalCount: Int,
+        context: ScoringContext,
+        config: Config,
+        boostedAuthors: Set<String>,
+        now: TimeInterval
     ) -> Double {
         let count = max(1, totalCount)
         // 1. 保留服务端 / 混排原始位次信号（线性衰减 1.2 -> 0.0）
@@ -580,11 +657,10 @@ enum BiliFeedRanker {
             total += 1.10
             isFavoredCreator = true
         }
-        if !profile.isEmpty {
+        if !context.profileIsEmpty {
             if !item.authorName.isEmpty {
-                if let affinity = profile.creatorAffinities.first(where: { $0.name == item.authorName }) {
-                    let maxScore = max(0.001, profile.creatorAffinities.first?.score ?? 1.0)
-                    total += 0.80 * min(1.0, affinity.score / maxScore)
+                if let affinity = context.affinityByName[item.authorName] {
+                    total += 0.80 * min(1.0, affinity.score / context.maxAffinityScore)
                     // 累计观看时长加权（按对数平滑，避免单一超长视频垄断）
                     if affinity.totalWatchSeconds > 0, config.watchTimeWeight > 0 {
                         total += min(0.45, log1p(affinity.totalWatchSeconds / 300.0) * 0.20) * config.watchTimeWeight
@@ -604,22 +680,20 @@ enum BiliFeedRanker {
                     } else if affinity.watchCount >= 2 {
                         isFavoredCreator = true
                     }
-                } else if let match = profile.authors.first(where: { $0.name == item.authorName }) {
-                    let maxAuthor = max(1, profile.authors.first?.count ?? 1)
-                    total += 0.55 * (Double(match.count) / Double(maxAuthor))
+                } else if let authorCount = context.authorCountByName[item.authorName] {
+                    total += 0.55 * (Double(authorCount) / Double(context.maxAuthorCount))
                     isFavoredCreator = true
                 }
             }
-            let lowerTitle = item.title.lowercased()
-            let interestTerms = Array((profile.tags.prefix(12) + profile.categories.prefix(5)).filter { $0.name.count >= 2 })
-            let maxTerm = max(0.001, interestTerms.map { $0.score > 0 ? $0.score : Double($0.count) }.max() ?? 1)
-            var keywordScore = 0.0
-            for term in interestTerms where lowerTitle.contains(term.name.lowercased()) {
-                let weight = term.score > 0 ? term.score : Double(term.count)
-                keywordScore += 0.22 * min(1, weight / maxTerm)
-                if keywordScore >= 0.66 { keywordScore = 0.66; break }
+            if !context.lowercasedTerms.isEmpty {
+                let lowerTitle = item.title.lowercased()
+                var keywordScore = 0.0
+                for entry in context.lowercasedTerms where lowerTitle.contains(entry.term) {
+                    keywordScore += 0.22 * min(1, entry.weight / context.maxTermWeight)
+                    if keywordScore >= 0.66 { keywordScore = 0.66; break }
+                }
+                total += keywordScore
             }
-            total += keywordScore
         }
 
         // 3. 互动质量（点赞 / 投币 / 收藏比率 + 弹幕密度 + 官方高质量推荐标签）
@@ -650,7 +724,7 @@ enum BiliFeedRanker {
             switch config.durationPreference {
             case .any:
                 if config.antiClickbait, sec < 30 { total -= 0.18 }
-                if let avgSec = profile.averageWatchSeconds, avgSec >= 60, config.watchTimeWeight > 0 {
+                if let avgSec = context.averageWatchSeconds, avgSec >= 60, config.watchTimeWeight > 0 {
                     let ratio = Double(sec) / avgSec
                     if ratio >= 0.5 && ratio <= 2.2 {
                         total += 0.16 * min(1.5, config.watchTimeWeight)
@@ -707,8 +781,11 @@ enum BiliFeedRanker {
         now: TimeInterval = Date().timeIntervalSince1970
     ) -> [VideoCardItem] {
         guard config.smartRank, items.count >= 2 else { return items }
+        let context = ScoringContext(profile: profile)
         var videoSlots: [Int] = []
         var scored: [(item: VideoCardItem, score: Double, index: Int)] = []
+        videoSlots.reserveCapacity(items.count)
+        scored.reserveCapacity(items.count)
         for (i, item) in items.enumerated() {
             let isRankableVideo: Bool
             switch item.target {
@@ -719,7 +796,7 @@ enum BiliFeedRanker {
             videoSlots.append(i)
             scored.append((
                 item,
-                score(item, originalIndex: i, totalCount: items.count, profile: profile, config: config, boostedAuthors: boostedAuthors, now: now),
+                score(item, originalIndex: i, totalCount: items.count, context: context, config: config, boostedAuthors: boostedAuthors, now: now),
                 i
             ))
         }
@@ -783,14 +860,34 @@ enum RecTuning {
         return Double(common) / Double(a.count + b.count - common)
     }
 
-    /// 同一个作者不连着出现；一页里同一个作者最多 `cap` 个（页面够长时，多出来的丢掉）。
-    static func diversify(_ items: [VideoCardItem], cap: Int = 3) -> [VideoCardItem] {
+    /// 可继续翻页的推荐流限制同作者占比。公开频道仅有一批近期内容，交错显示但保留全部。
+    static func diversify(_ items: [VideoCardItem], cap: Int? = 3) -> [VideoCardItem] {
+        if cap == nil {
+            var order: [String] = []
+            var channels: [String: [VideoCardItem]] = [:]
+            for item in items {
+                let id = item.channelID.isEmpty ? item.authorName : item.channelID
+                if channels[id] == nil { order.append(id) }
+                channels[id, default: []].append(item)
+            }
+            var output: [VideoCardItem] = []
+            var index = 0
+            while !order.isEmpty {
+                order = order.filter { id in
+                    guard let group = channels[id], index < group.count else { return false }
+                    output.append(group[index])
+                    return index + 1 < group.count
+                }
+                index += 1
+            }
+            return output
+        }
         var counts: [String: Int] = [:]
         var pool: [VideoCardItem] = []
         for item in items {
             guard !item.authorName.isEmpty else { pool.append(item); continue }
             counts[item.authorName, default: 0] += 1
-            if counts[item.authorName]! > cap, items.count >= 12 { continue }
+            if let cap, counts[item.authorName, default: 0] > cap, items.count >= 12 { continue }
             pool.append(item)
         }
         // 贪心：每次取第一个和上一张不同作者的；实在没有就按原顺序。
@@ -841,7 +938,7 @@ enum RecTuning {
                 out = BiliFeedRanker.rerank(out, profile: profile, config: config, boostedAuthors: boosted)
             }
         }
-        if defaults.bool(forKey: diversityKey) { out = diversify(out) }
+        if defaults.bool(forKey: diversityKey) { out = diversify(out, cap: platform == .youtube ? nil : 3) }
         return out
     }
 

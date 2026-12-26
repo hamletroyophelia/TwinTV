@@ -1,8 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// 主窗口，布局照 wiliwili `resources/xml/activity/main.xml`：
-/// 左侧竖向标签栏（首页、动态、我的，选中时换成粉色的 activate 图标），底部是消息与设置两个圆形按钮。
+/// 双平台分组导航。折叠侧栏只改变内容宽度，保留各页位置与播放会话。
 struct MainView: View {
     /// 侧栏栏目：哔哩哔哩、YouTube 与独立的双平台音乐空间。
     enum Section: String, Hashable, CaseIterable {
@@ -11,19 +10,20 @@ struct MainView: View {
         var isYouTube: Bool { [.ytHome, .ytSubscriptions, .ytLibrary].contains(self) }
         var isMusic: Bool { self == .music }
 
-        var icon: String {
-            switch self {
-            case .home: "ico-home"
-            case .dynamic: "ico-dynamic"
-            case .mine: "ico-mine"
-            default: ""
-            }
+        func isEnabled(bilibili: Bool, youtube: Bool) -> Bool {
+            if isMusic { return bilibili || youtube }
+            return isYouTube ? youtube : bilibili
+        }
+
+        func enabledDestination(bilibili: Bool, youtube: Bool) -> Self {
+            if isEnabled(bilibili: bilibili, youtube: youtube) { return self }
+            return youtube ? .ytHome : .home
         }
 
         var fallback: String {
             switch self {
             case .home: "house"
-            case .dynamic: "wind"
+            case .dynamic: "sparkles.rectangle.stack"
             case .mine: "person"
             case .ytHome: "play.rectangle"
             case .ytSubscriptions: "rectangle.stack.badge.play"
@@ -68,17 +68,31 @@ struct MainView: View {
         }
     }
 
+    @Binding var incomingURL: URL?
+    var waitingForAccounts: Set<RecPlatform> = []
+
+    /// A cold launch via twintv:// must not start a guest playback just before
+    /// credentials are loaded. The other platform may still be awaiting approval.
+    static func readyLink(_ url: URL?, waitingFor accounts: Set<RecPlatform>) -> URL? {
+        guard let url, let match = LinkRouter.parse(url) else { return nil }
+        let platform: RecPlatform
+        if case .youtube = match.target { platform = .youtube } else { platform = .bilibili }
+        return accounts.contains(platform) ? nil : url
+    }
     @Environment(\.openSettings) private var openSettings
     @State private var section: Section = Section(
         rawValue: UserDefaults.standard.string(forKey: GeneralSettings.launchSectionKey) ?? "") ?? .home
     /// 打开过的栏目保持存活：切回去时内容、滚动位置都还在，不重新请求。
     @State private var visited: Set<Section> = []
-    @Namespace private var sidebarPill
-    @State private var hoveredItem: Section?
-    @State private var sidebarHovered = false
+    @AppStorage(SidebarLayout.collapsedKey) private var sidebarCollapsed = false
+    @State private var disabledPlatform: String?
     /// 正在播放的视频。全屏页盖住窗口；返回后收成角落里的小窗，播放不中断。
     @State private var playing: String?
     @State private var playingYouTube: String?
+    @State private var startTime: Double?
+    @State private var initialPart: Int?
+    @State private var downloadCID: UInt64?
+    @State private var playbackRevision = 0
     @State private var miniPlayer = false
     /// 是否已弹出为应用外独立悬浮窗（`FloatingMiniWindow`），弹出时隐藏主窗口内小窗但保持播放模型存活。
     @State private var miniPoppedOut = false
@@ -88,8 +102,12 @@ struct MainView: View {
     @State private var miniContainer = CGSize.zero
     @State private var startInMusicMode = false
     @State private var searching = false
+    @State private var searchSeed = ""
+    @State private var homeTab: HomeTabView.Tab = .recommend
+    @State private var mineTab: MineTabView.Tab = .history
     @State private var showCommandPalette = false
     @State private var showOpenLink = false
+    @State private var shortLink: VideoCardItem?
     @State private var showDownloads = false
     @State private var showQueue = false
     /// 正在查看的一组图片（评论里点图片打开），盖在所有页面之上。
@@ -119,16 +137,52 @@ struct MainView: View {
 
     /// 当前栏目所属平台被关掉时，切到另一个平台的首页。
     private func ensureSectionEnabled() {
-        if section.isMusic { return }
-        if section.isYouTube, !youtubeOn { section = .home }
-        if !section.isYouTube, !bilibiliOn { section = .ytHome }
+        playQueue.configure(bilibili: bilibiliOn, youtube: youtubeOn)
+        section = section.enabledDestination(bilibili: bilibiliOn, youtube: youtubeOn)
+    }
+
+    /// Release only the affected platform's overlays. The other player and saved lists survive.
+    private func closePlatform(_ platform: RecPlatform) {
+        if platform == .bilibili {
+            shortLink = nil
+            upSpace = nil
+            viewingImages = nil
+            if !bilibiliOn { showDownloads = false }
+            if playing != nil || playingLive != nil || playingSeason != nil {
+                setMiniPlayer(false)
+                playing = nil
+                playingSeason = nil
+                playingLive = nil
+            }
+        } else {
+            ytChannel = nil
+            if playingYouTube != nil {
+                setMiniPlayer(false)
+                playingYouTube = nil
+            }
+        }
+        if playQueue.loadingPlatform == platform { playQueue.stopFilling() }
+    }
+
+    private static var titleBarHeight: CGFloat {
+        NSWindow.frameRect(forContentRect: .zero, styleMask: .titled).height
     }
 
     var body: some View {
         shellWithPlayerOverlays
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if let shortLink {
+                    ShortLinkStatus(item: shortLink, onCancel: { self.shortLink = nil }) { match in
+                        guard self.shortLink?.id == shortLink.id else { return }
+                        open(match.cardItem)
+                    }
+                    .id(shortLink.id)
+                }
+            }
             // 没有单独指定字体的文字（错误提示、空状态等）用正文字号，这样也跟随“文字大小”设置。
             .font(TwinFont.body)
-            .frame(minWidth: 900, minHeight: 580)
+            // SwiftUI's content minimum excludes the hidden title bar. Target an outer 900 × 580 window.
+            .frame(minWidth: 900, minHeight: max(540, 580 - Self.titleBarHeight))
             .onReceive(NotificationCenter.default.publisher(for: .twinNavigate)) { note in
                 guard let raw = note.object as? String,
                     let dest = Self.resolveNavigation(raw, bilibiliOn: bilibiliOn, youtubeOn: youtubeOn)
@@ -143,16 +197,34 @@ struct MainView: View {
                 presentSearch()
             }
             .onReceive(NotificationCenter.default.publisher(for: .twinOpenCommandPalette)) { _ in
+                if !showCommandPalette { NSApp.keyWindow?.makeFirstResponder(nil) }
                 showCommandPalette.toggle()
             }
             .onExitCommand { dismissFront() }
+            .background {
+                if overlayOpen && !showCommandPalette && !showOpenLink && viewingImages == nil {
+                    Button("返回上一层", action: dismissFront)
+                        .keyboardShortcut(.cancelAction)
+                        .frame(width: 0, height: 0).clipped().opacity(0).accessibilityHidden(true)
+                }
+            }
+            .alert("此平台已关闭", isPresented: Binding(
+                get: { disabledPlatform != nil }, set: { if !$0 { disabledPlatform = nil } })) {
+                Button("打开设置") { openSettings() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("在设置中启用\(disabledPlatform ?? "对应平台")后，再打开这条内容。")
+            }
             .onReceive(NotificationCenter.default.publisher(for: .twinOpenURLPrompt)) { _ in
                 showOpenLink = true
             }
             .onReceive(NotificationCenter.default.publisher(for: .twinToggleMiniPlayer)) { _ in
                 toggleMiniPlayer()
             }
-            .onOpenURL { url in
+            .task(id: Self.readyLink(incomingURL, waitingFor: waitingForAccounts)) {
+                guard !Task.isCancelled,
+                      let url = Self.readyLink(incomingURL, waitingFor: waitingForAccounts) else { return }
+                incomingURL = nil
                 if let match = LinkRouter.parse(url) { open(match.cardItem) }
             }
             .sheet(isPresented: $showOpenLink) {
@@ -171,8 +243,21 @@ struct MainView: View {
                     PlaybackMenuState.shared.clearTypingIfNoTextResponder()
                 }
             }
-            .onChange(of: bilibiliOn) { ensureSectionEnabled() }
-            .onChange(of: youtubeOn) { ensureSectionEnabled() }
+            .onChange(of: bilibiliOn) { _, enabled in
+                if !enabled { closePlatform(.bilibili) }
+                ensureSectionEnabled()
+            }
+            .onChange(of: youtubeOn) { _, enabled in
+                if !enabled { closePlatform(.youtube) }
+                ensureSectionEnabled()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .twinClearYouTubeLocalData)) { _ in
+                YouTubePlayerController.current?.stop()
+                closePlatform(.youtube)
+                if searching { searching = false }
+            }
+            .onChange(of: AccountModel.shared.scope) { _, _ in closePlatform(.bilibili) }
+            .onChange(of: YouTubeAccount.shared.scope) { _, _ in closePlatform(.youtube) }
             .background {
                 GeometryReader { proxy in
                     Color.clear
@@ -193,16 +278,22 @@ struct MainView: View {
         ZStack(alignment: .leading) {
             TwinTheme.background.ignoresSafeArea()
             content
-                .padding(.leading, Self.sidebarWidth + TwinSpacing.inset)
+                .padding(.leading, SidebarLayout.width(collapsed: sidebarCollapsed, scale: TwinTextScale.current) + TwinSpacing.inset)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            sidebar
+            sidebar.accessibilityHidden(overlayOpen)
         }
+        .animation(TwinMotion.quick, value: sidebarCollapsed)
         .ignoresSafeArea()
         // 搜索、播放页等浮层打开时，下面被盖住的页面不进入辅助功能树（否则 VoiceOver 会读到、按到被盖住的卡片）。
+        .accessibilityElement(children: .contain)
         .accessibilityHidden(overlayOpen)
+        .disabled(overlayOpen)
         .overlay {
             if searching {
-                SearchView(onSelect: open, onClose: { searching = false })
+                SearchView(onSelect: open, onClose: { searching = false },
+                           preferYouTube: section.isYouTube, initialQuery: searchSeed)
+                    .id(searchSeed)
+                    .twinBrowserLayer(active: ShellLogic.front(shellSnapshot()) == .search)
                     .transition(.opacity)
             }
         }
@@ -210,6 +301,7 @@ struct MainView: View {
         .overlay {
             if showDownloads {
                 DownloadsView(onSelect: open, onClose: { showDownloads = false })
+                    .twinBrowserLayer(active: ShellLogic.front(shellSnapshot()) == .downloads)
                     .transition(.twinPage)
             }
         }
@@ -217,6 +309,7 @@ struct MainView: View {
         .overlay {
             if showQueue {
                 PlayQueueView(onSelect: open, onClose: { showQueue = false })
+                    .twinBrowserLayer(active: ShellLogic.front(shellSnapshot()) == .queue)
                     .transition(.twinPage)
             }
         }
@@ -229,6 +322,7 @@ struct MainView: View {
                     onClose: { upSpace = nil }
                 )
                 .id(mid)
+                .twinBrowserLayer(active: ShellLogic.front(shellSnapshot()) == .up)
                 .transition(.twinPage)
             }
         }
@@ -241,6 +335,7 @@ struct MainView: View {
                     onClose: { ytChannel = nil }
                 )
                 .id(channel.id)
+                .twinBrowserLayer(active: ShellLogic.front(shellSnapshot()) == .channel)
                 .transition(.twinPage)
             }
         }
@@ -253,8 +348,8 @@ struct MainView: View {
                 if let bvid = playing {
                     MiniPlayerOverlayLayout(active: miniPlayer, offset: miniVisualOffset) {
                         VideoDetailView(
-                            bvid: bvid,
-                            isMiniPlayer: miniPlayer,
+                            bvid: bvid, startTime: startTime, initialPart: initialPart, downloadCID: downloadCID,
+                            isMiniPlayer: miniPlayer, isPoppedOut: miniPoppedOut,
                             initialMusicMode: startInMusicMode,
                             onToggleMiniPlayer: toggleMiniPlayer,
                             onPopOutStateChange: { popped in
@@ -267,6 +362,9 @@ struct MainView: View {
                                 // 分 P、合集、相关推荐的连播：小窗继续小窗，播放页继续播放页。
                                 miniDrag = .zero
                                 startInMusicMode = false
+                                startTime = nil
+                                initialPart = nil
+                                downloadCID = nil
                                 playing = $0
                             },
                             onMinimize: tuckPlayingIntoMini,
@@ -279,9 +377,10 @@ struct MainView: View {
                                 playing = nil
                             }
                         )
-                        .id(bvid)
+                        .id("\(bvid)-\(playbackRevision)")
                         .opacity(miniPoppedOut ? 0 : 1)
                         .allowsHitTesting(!miniPoppedOut)
+                        .accessibilityHidden(miniPoppedOut)
                     }
                     .animation(nil, value: miniPlayer)
                     .transition(.twinPage)
@@ -290,11 +389,10 @@ struct MainView: View {
             .animation(TwinMotion.page, value: playing)
             .overlay {
                 if let videoID = playingYouTube {
-                    MiniPlayerOverlayLayout(active: miniPlayer, offset: miniVisualOffset) {
+                    MiniPlayerOverlayLayout(active: miniPlayer, offset: miniVisualOffset, accessoryHeight: MiniPlayerMetrics.youtubeBar) {
                         YouTubePlayerView(
-                            videoID: videoID,
-                            isMiniPlayer: miniPlayer,
-                            initialMusicMode: startInMusicMode,
+                            videoID: videoID, startTime: startTime,
+                            isMiniPlayer: miniPlayer, isPoppedOut: miniPoppedOut,
                             onToggleMiniPlayer: toggleMiniPlayer,
                             onPopOutStateChange: { popped in
                                 miniPoppedOut = popped
@@ -305,6 +403,9 @@ struct MainView: View {
                             onOpenVideo: {
                                 miniDrag = .zero
                                 startInMusicMode = false
+                                startTime = nil
+                                initialPart = nil
+                                downloadCID = nil
                                 playingYouTube = $0
                             },
                             onMinimize: tuckPlayingIntoMini,
@@ -317,9 +418,10 @@ struct MainView: View {
                                 playingYouTube = nil
                             }
                         )
-                        .id(videoID)
+                        .id("\(videoID)-\(playbackRevision)")
                         .opacity(miniPoppedOut ? 0 : 1)
                         .allowsHitTesting(!miniPoppedOut)
+                        .accessibilityHidden(miniPoppedOut)
                     }
                     .animation(nil, value: miniPlayer)
                     .transition(.twinPage)
@@ -328,8 +430,8 @@ struct MainView: View {
             .animation(TwinMotion.page, value: playingYouTube)
             .overlay {
                 if let season = playingSeason {
-                    SeasonDetailView(seasonID: season.id, initialEpID: season.epID, onClose: { playingSeason = nil })
-                        .id("\(season.id)-\(season.epID ?? 0)")
+                    SeasonDetailView(seasonID: season.id, initialEpID: season.epID, startTime: startTime, downloadCID: downloadCID, onClose: { playingSeason = nil })
+                        .id("\(season.id)-\(season.epID ?? 0)-\(playbackRevision)")
                         .transition(.twinPage)
                 }
             }
@@ -353,6 +455,8 @@ struct MainView: View {
                 }
             }
             .animation(TwinMotion.fade, value: viewingImages != nil)
+            .disabled(showCommandPalette)
+            .accessibilityHidden(showCommandPalette)
             .overlay {
                 if showCommandPalette {
                     CommandPaletteView(
@@ -401,6 +505,7 @@ struct MainView: View {
 
     /// 按浮层规则改状态。已经在小窗里的视频不会被展开。
     private func perform(_ command: ShellLogic.Command) {
+        shortLink = nil
         apply(ShellLogic.reduce(shellSnapshot(), command))
     }
 
@@ -418,6 +523,7 @@ struct MainView: View {
 
     private func presentSearch() {
         guard bilibiliOn || youtubeOn else { return }
+        searchSeed = ""
         perform(.search)
     }
 
@@ -444,6 +550,7 @@ struct MainView: View {
             return
         }
         if showOpenLink { return }
+        if shortLink != nil { shortLink = nil; return }
         let current = shellSnapshot()
         guard let layer = ShellLogic.front(current) else { return }
         if PlaybackMenuState.shared.typing, layer == .video || layer == .season || layer == .live { return }
@@ -452,6 +559,12 @@ struct MainView: View {
 
     private func executePaletteAction(_ action: CommandPaletteView.Action) {
         switch action {
+        case .home(let requested):
+            homeTab = requested
+            goToSection(.home)
+        case .mine(let requested):
+            mineTab = requested
+            goToSection(.mine)
         case .section(let target):
             goToSection(target)
         case .queue:
@@ -463,27 +576,19 @@ struct MainView: View {
         case .settings:
             openSettings()
         case .search(let query):
-            recordSearchHistory(query)
-            presentSearch()
+            searchSeed = query
+            perform(.search)
         case .openDirect(let item):
             open(item)
         case .playbackNotification(let name):
-            NotificationCenter.default.post(name: name, object: nil)
+            Task { @MainActor in
+                await Task.yield()
+                PlaybackMenuState.shared.clearTypingIfNoTextResponder()
+                NotificationCenter.default.post(name: name, object: nil)
+            }
         case .appearance(let value):
             UserDefaults.standard.set(value, forKey: GeneralSettings.appearanceKey)
             TwinThemeMode.apply(setting: value)
-        }
-    }
-
-    private func recordSearchHistory(_ query: String) {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let key = "searchHistory"
-        let existing = (UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode([String].self, from: $0) }) ?? []
-        var updated = existing.filter { $0 != trimmed }
-        updated.insert(trimmed, at: 0)
-        if let encoded = try? JSONEncoder().encode(Array(updated.prefix(20))) {
-            UserDefaults.standard.set(encoded, forKey: key)
         }
     }
 
@@ -531,205 +636,32 @@ struct MainView: View {
         }
     }
 
-    static let sidebarWidth: CGFloat = 68
-
-    /// 浮动玻璃侧栏：wiliwili 的首页/动态/我的三个图标，加上 YouTube；底部消息与设置。
-    /// 选中项是粉色图标加淡粉色圆角底，与标签栏的选中样式一致。
     private var sidebar: some View {
-        VStack(spacing: 6) {
-            if bilibiliOn { sidebarGroup(.bilibili, items: [.home, .dynamic, .mine]) }
-            if youtubeOn { sidebarGroup(.youtube, items: [.ytHome, .ytSubscriptions, .ytLibrary]) }
-            if bilibiliOn || youtubeOn { sidebarItem(.music) }
-            Spacer()
-            Button {
-                showCommandPalette = true
-            } label: {
-                Image(systemName: "command")
-                    .font(.system(size: TwinFont.Size.title, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 40, height: 40)
-                    .twinHoverPill(accent: section.accent, active: showCommandPalette)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.twinPress)
-            .twinIconLabel("命令面板（⌘K）")
-            Button {
-                perform(.queue)
-            } label: {
-                Image(systemName: playQueue.items.isEmpty ? "list.bullet.rectangle.portrait" : "list.bullet.rectangle.portrait.fill")
-                    .font(.system(size: 20, weight: .regular))
-                    .foregroundStyle(playQueue.items.isEmpty ? .secondary : TwinTheme.text(for: section.accent))
-                    .frame(width: 40, height: 40)
-                    .overlay(alignment: .topTrailing) {
-                        if !playQueue.items.isEmpty {
-                            Text("\(min(playQueue.items.count, 99))")
-                                .font(.system(size: TwinFont.Size.micro, weight: .bold)).foregroundStyle(.white)
-                                .frame(minWidth: 14, minHeight: 14)
-                                .background(section.accent, in: Circle())
-                                .offset(x: -2, y: 4)
-                        }
-                    }
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.twinPress)
-            .twinIconLabel(playQueue.items.isEmpty ? "播放清单" : "播放清单（\(playQueue.items.count) 个视频）")
-            if bilibiliOn {
-                Button {
-                    perform(.downloads)
-                } label: {
-                    Image(systemName: downloads.activeCount > 0 ? "arrow.down.circle.fill" : "arrow.down.circle")
-                        .font(.system(size: 20, weight: .regular))
-                        .foregroundStyle(downloads.activeCount > 0 ? TwinTheme.bilibiliText : .secondary)
-                        .symbolEffect(.pulse, isActive: downloads.activeCount > 0)
-                        .frame(width: 40, height: 40)
-                        .overlay(alignment: .topTrailing) {
-                            if downloads.activeCount > 0 {
-                                Text("\(downloads.activeCount)")
-                                    .font(.system(size: TwinFont.Size.micro, weight: .bold)).foregroundStyle(.white)
-                                    .frame(minWidth: 14, minHeight: 14)
-                                    .background(TwinTheme.bilibili, in: Circle())
-                                    .offset(x: -2, y: 4)
-                            }
-                        }
-                        .contentShape(Circle())
-                }
-                .buttonStyle(.twinPress)
-                .twinIconLabel(downloads.activeCount > 0 ? "下载（\(downloads.activeCount) 个进行中）" : "下载")
-            }
-            railButton("ico-setting", fallback: "gearshape", help: "设置（⌘,）：哔哩哔哩与 YouTube") { openSettings() }
-        }
-        .padding(.top, TwinSpacing.s)
-        .padding(.bottom, TwinSpacing.mPlus)
-        .frame(width: Self.sidebarWidth)
-        .frame(maxHeight: .infinity)
-        .background {
-            TwinVibrancyView(material: .sidebar, blendingMode: .behindWindow)
-                .clipShape(RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous))
-        }
-        .twinSpecularGlass(
-            in: RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous),
-            accent: glassTintOn ? section.accent : nil,
-            hovered: sidebarHovered)
-        .onHover { sidebarHovered = $0 }
-        .animation(TwinMotion.osdReveal, value: sidebarHovered)
-        .animation(TwinMotion.standard, value: section.isYouTube)
-        // 侧栏整体从红绿灯下方开始：之前面板顶到窗口边，红绿灯压在玻璃的圆角上。
-        .padding(.top, TwinSpacing.titleBar)
-        .padding(.bottom, TwinSpacing.inset)
-        .padding(.leading, TwinSpacing.inset)
-    }
-
-    enum Platform {
-        case bilibili, youtube
-        var color: Color { self == .bilibili ? TwinTheme.bilibili : TwinTheme.youtube }
-        var name: String { self == .bilibili ? "哔哩哔哩" : "YouTube" }
-    }
-
-    /// 侧栏的一组：顶部是平台图标（小电视 / 播放键，当前平台为实心），下面是该平台的栏目。
-    private func sidebarGroup(_ platform: Platform, items: [Section]) -> some View {
-        let active = items.contains(section)
-        return VStack(spacing: TwinSpacing.xs) {
-            platformMark(platform, active: active)
-                .padding(.bottom, 2)
-            ForEach(items, id: \.self) { sidebarItem($0) }
-        }
-        .padding(.vertical, TwinSpacing.s)
-        .frame(width: 60)
-        // 不再给整组铺淡色底：选中项已有品牌色底，平台图标也会变成实心，两层粉色叠在一起显得重。
-        .animation(TwinMotion.quick, value: active)
-    }
-
-    private func platformMark(_ platform: Platform, active: Bool) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: TwinRadius.small, style: .continuous)
-                .fill(active ? platform.color : platform.color.opacity(0.18))
-            // 两个平台都用小电视：哔哩哔哩粉色、YouTube 红色（与应用图标一致）。
-            ZStack {
-                RoundedRectangle(cornerRadius: TwinRadius.badge, style: .continuous)
-                    .stroke(active ? Color.white : platform.color, lineWidth: 1.8)
-                    .frame(width: 18, height: 13)
-                    .offset(y: 2)
-                if platform == .bilibili {
-                    HStack(spacing: 5) {
-                        Capsule().frame(width: 1.8, height: 3.5)
-                        Capsule().frame(width: 1.8, height: 3.5)
-                    }
-                    .offset(y: 3)
-                } else {
-                    Image(systemName: "play.fill").font(.system(size: 6.5, weight: .black)).offset(x: 0.5, y: 2)
-                }
-                HStack(spacing: 8) {  // token-lint:allow 图标内部的图形尺寸，不跟间距令牌走
-                    Capsule().frame(width: 1.8, height: 5).rotationEffect(.degrees(-35))
-                    Capsule().frame(width: 1.8, height: 5).rotationEffect(.degrees(35))
-                }
-                .offset(y: -6.5)
-            }
-            .foregroundStyle(active ? Color.white : platform.color)
-        }
-        .frame(width: 30, height: 22)
-        .help(platform.name)
-        .accessibilityLabel(platform.name)
-    }
-
-    private func sidebarItem(_ item: Section) -> some View {
-        let selected = item == section
-        return Button {
-            goToSection(item)
-        } label: {
-            VStack(spacing: 3) {
-                if item.isYouTube || item.isMusic {
-                    Image(systemName: selected && !item.isMusic ? item.fallback + ".fill" : item.fallback)
-                        .font(.system(size: 18, weight: .medium))
-                        .frame(height: 24)
-                } else {
-                    TwinIcon(name: selected ? item.icon + "-activate" : item.icon, fallback: item.fallback, size: 24)
-                }
-                Text(item.title).font(.system(size: TwinFont.Size.caption, weight: .medium))
-            }
-            .foregroundStyle(selected ? TwinTheme.text(for: item.accent) : hoveredItem == item ? TwinTheme.textStrong : .secondary)
-            .frame(width: 52, height: 48)
-            .background {
-                if selected {
-                    // 选中底在同一平台的栏目之间滑动。
-                    RoundedRectangle(cornerRadius: TwinRadius.card, style: .continuous).fill(item.accent.opacity(0.14))
-                        .matchedGeometryEffect(id: item.isYouTube ? "yt" : "bili", in: sidebarPill)
-                } else if hoveredItem == item {
-                    RoundedRectangle(cornerRadius: TwinRadius.card, style: .continuous).fill(TwinTheme.fillStrong)
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: TwinRadius.card))
-        }
-        .buttonStyle(.twinPress)
-        .onHover { inside in
-            if inside { hoveredItem = item } else if hoveredItem == item { hoveredItem = nil }
-        }
-        .animation(TwinMotion.hover, value: hoveredItem)
-        .help((item.isYouTube ? "YouTube · " : "哔哩哔哩 · ") + item.title)
-    }
-
-    private func railButton(_ icon: String, fallback: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            TwinIcon(name: icon, fallback: fallback, size: 26)
-                .foregroundStyle(.secondary)
-                .frame(width: 40, height: 40)
-                .contentShape(Circle())
-        }
-        .buttonStyle(.twinPress)
-        .twinIconLabel(help)
+        TwinSidebar(
+            selection: section, collapsed: $sidebarCollapsed, bilibili: bilibiliOn, youtube: youtubeOn,
+            glassTint: glassTintOn, queueCount: playQueue.items.count, downloadCount: downloads.activeCount,
+            select: goToSection, commands: { showCommandPalette = true }, queue: { perform(.queue) },
+            downloads: { perform(.downloads) }, settings: { openSettings() })
     }
 
     /// 栏目内容。打开过的栏目都留在视图树里（只显示当前的）：切换不重建、不重新请求，滚动位置也保留；
     /// 没打开过的不创建。隐藏的栏目整体 disabled，它们的 ⌘R 等快捷键不会响应。
     private var content: some View {
         ZStack {
-            ForEach(Section.allCases.filter { visited.contains($0) || $0 == section }, id: \.self) { item in
+            // Filter before the first body evaluation. onAppear alone is too late
+            // for an old launch preference pointing to a now-disabled platform.
+            ForEach(Section.allCases.filter {
+                ($0 == section || visited.contains($0)) && $0.isEnabled(bilibili: bilibiliOn, youtube: youtubeOn)
+            }, id: \.self) { item in
                 let current = item == section
                 page(item)
                     .opacity(current ? 1 : 0)
                     .offset(y: current || TwinMotion.reduced ? 0 : 6)
                     .allowsHitTesting(current)
                     .disabled(!current)
-                    .accessibilityHidden(!current)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityHidden(!current || overlayOpen)
+                    .environment(\.twinAmbientActive, current && !overlayOpen)
                     .zIndex(current ? 1 : 0)
             }
         }
@@ -737,7 +669,7 @@ struct MainView: View {
         .onAppear { visited.insert(section) }
         .onChange(of: section) { _, new in visited.insert(new) }
         // 关掉的平台不再保留它的页面。
-        .onChange(of: bilibiliOn) { _, on in if !on { visited = visited.filter(\.isYouTube) } }
+        .onChange(of: bilibiliOn) { _, on in if !on { visited = visited.filter { $0.isYouTube || $0.isMusic } } }
         .onChange(of: youtubeOn) { _, on in if !on { visited = visited.filter { !$0.isYouTube } } }
     }
 
@@ -745,17 +677,19 @@ struct MainView: View {
     private func page(_ item: Section) -> some View {
         switch item {
         case .home:
-            HomeTabView(onSelect: open, onSearch: presentSearch)
+            HomeTabView(tab: $homeTab, onSelect: open, onSearch: presentSearch)
+                .id(AccountModel.shared.sessionVersion)
         case .dynamic:
             DynamicTabView(onSelect: open)
+                .id(AccountModel.shared.sessionVersion)
         case .mine:
-            MineTabView(onSelect: open)
+            MineTabView(onSelect: open, tab: $mineTab)
         case .ytHome:
-            YouTubeSectionView(page: .home, onSelect: open)
+            YouTubeSectionView(page: .home, onSelect: open).id(YouTubeAccount.shared.scope)
         case .ytSubscriptions:
-            YouTubeSectionView(page: .subscriptions, onSelect: open)
+            YouTubeSectionView(page: .subscriptions, onSelect: open).id(YouTubeAccount.shared.scope)
         case .ytLibrary:
-            YouTubeSectionView(page: .library, onSelect: open)
+            YouTubeSectionView(page: .library, onSelect: open).id(YouTubeAccount.shared.scope)
         case .music:
             MusicTabView(onPlayMusic: { open($0, musicMode: true) })
         }
@@ -772,10 +706,30 @@ struct MainView: View {
 
     /// `handoff` 为连播时，小窗继续小窗，搜索、下载和播放清单也留着。
     private func open(_ item: VideoCardItem, musicMode: Bool = false, handoff: ShellLogic.Handoff) {
+        shortLink = nil
+        if case .web(let url) = item.target, BiliShortLink.canonical(url) != nil {
+            guard bilibiliOn else { disabledPlatform = "哔哩哔哩"; return }
+            shortLink = item
+            return
+        }
+        switch item.target {
+        case .youtube where !youtubeOn: disabledPlatform = "YouTube"; return
+        case .video, .live, .season:
+            if !bilibiliOn { disabledPlatform = "哔哩哔哩"; return }
+        default: break
+        }
         let effect = ShellLogic.playbackHandoff(handoff)
         switch item.target {
+        case .video, .youtube, .season:
+            startTime = item.startTime
+            initialPart = item.initialPart
+            if startTime != nil || initialPart != nil || downloadCID != item.downloadCID { playbackRevision += 1 }
+            downloadCID = item.downloadCID
+        default: break
+        }
+        switch item.target {
         case .web(let url):
-            NSWorkspace.shared.open(url)
+            if YouTubePlayerController.canOpenLink(url) { NSWorkspace.shared.open(url) }
         case .video(let bvid):
             if effect.clearPanels {
                 showQueue = false
@@ -823,7 +777,7 @@ struct MainView: View {
             }
             if effect.expand { setMiniPlayer(false) }
             miniDrag = .zero
-            startInMusicMode = musicMode
+            startInMusicMode = false
             playing = nil
             playingSeason = nil
             playingLive = nil
@@ -837,7 +791,46 @@ struct MainView: View {
 }
 
 
-/// 打开链接弹层（⌘O）：支持粘贴 B 站 / YouTube 网页链接、BV 号、番剧 ss 号或 `twintv://` 协议；
+private struct ShortLinkStatus: View {
+    let item: VideoCardItem
+    let onCancel: () -> Void
+    let onResolved: (LinkRouter.Match) -> Void
+    @State private var attempt = 0
+    @State private var failure: String?
+
+    var body: some View {
+        HStack(spacing: TwinSpacing.m) {
+            if let failure {
+                Label(failure, systemImage: "exclamationmark.circle")
+                Button("重试") { self.failure = nil; attempt += 1 }
+            } else {
+                ProgressView().controlSize(.small)
+                Text("正在解析哔哩哔哩短链接…")
+            }
+            Button("取消", action: onCancel)
+        }
+        .font(TwinFont.body)
+        .frame(maxWidth: .infinity)
+        .padding(TwinSpacing.m)
+        .background(.regularMaterial)
+        .task(id: attempt) {
+            guard case .web(let url) = item.target else { return }
+            do {
+                var match = try await BiliShortLink.resolve(url)
+                try Task.checkCancellation()
+                if case .video = match.target { match.part = item.initialPart ?? match.part }
+                if case .live = match.target {} else { match.startTime = item.startTime ?? match.startTime }
+                onResolved(match)
+            } catch {
+                guard !Task.isCancelled else { return }
+                failure = (error as? URLError)?.code == .unsupportedURL
+                    ? "短链接已失效或不指向支持的视频，请粘贴完整链接。" : error.twinUserMessage
+            }
+        }
+    }
+}
+
+/// 打开链接弹层（⌘O）：支持粘贴 B 站 / YouTube 网页链接、BV 号、番剧 ss / ep 号或 `twintv://` 协议；
 /// 打开时若剪贴板里已有可识别的视频链接会自动填入。
 private struct OpenLinkSheet: View {
     let onOpen: (LinkRouter.Match) -> Void
@@ -850,7 +843,7 @@ private struct OpenLinkSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: TwinSpacing.mPlus) {
             Text("打开视频链接").font(TwinFont.pageTitle)
-            Text("支持哔哩哔哩（视频 / 番剧 ss / 直播 / BV 号）、YouTube 链接与 twintv:// 协议。")
+            Text("支持哔哩哔哩视频、直播、b23.tv 短链接、BV / ss / ep 编号，以及 YouTube 和 twintv:// 链接。")
                 .font(TwinFont.meta)
                 .foregroundStyle(TwinTheme.fontGrey)
             TextField("粘贴链接或 BV 号…", text: $input)
@@ -892,5 +885,18 @@ private struct OpenLinkSheet: View {
                 input = clip.trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
+    }
+}
+
+extension View {
+    /// Keep the feed and scroll position alive. macOS can still expose a covered
+    /// overlay's text field and Back button when only accessibilityHidden is set.
+    func twinBrowserLayer(active: Bool) -> some View {
+        self
+            .opacity(active ? 1 : 0)
+            .allowsHitTesting(active)
+            .disabled(!active)
+            .accessibilityElement(children: .contain)
+            .accessibilityHidden(!active)
     }
 }

@@ -53,7 +53,9 @@ final class LoopbackServer: @unchecked Sendable {
     }
 
     func start() async throws -> UInt16 {
-        let params = NWParameters.tcp
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        let params = NWParameters(tls: nil, tcp: tcp)
         params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         params.allowLocalEndpointReuse = true
         let listener = try NWListener(using: params)
@@ -145,7 +147,11 @@ final class LoopbackServer: @unchecked Sendable {
             let end = buffer.range(of: Self.headerEnd)
         else { return }
         let head = buffer[buffer.startIndex..<end.lowerBound]
-        connBuffers[key] = Data(buffer[end.upperBound...])
+        if end.upperBound == buffer.endIndex {
+            connBuffers[key]?.removeAll(keepingCapacity: true)
+        } else {
+            connBuffers[key] = Data(buffer[end.upperBound...])
+        }
         guard let request = HTTPRequestHead(String(decoding: head, as: UTF8.self)) else {
             conn.cancel()
             return
@@ -194,7 +200,7 @@ final class LoopbackServer: @unchecked Sendable {
                         if let hit {
                             let head = "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\n"
                                 + "Connection: keep-alive\r\nContent-Range: \(hit.contentRange)\r\nContent-Length: \(hit.body.count)\r\n\r\n"
-                            tap?(hit.body)
+                            if let tap { tap(Data(hit.body)) }
                             // 分两次发送：避免把最多 48 MB 的分段复制一份只为拼上几十字节响应头。
                             conn.send(content: Data(head.utf8), completion: .idempotent)
                             conn.send(content: hit.body, completion: .contentProcessed { _ in done(true) })
@@ -247,9 +253,11 @@ final class LoopbackServer: @unchecked Sendable {
         var request = URLRequest(url: url)
         for (k, v) in upstreamHeaders { request.setValue(v, forHTTPHeaderField: k) }
         request.cachePolicy = .reloadIgnoringLocalCacheData
+        let connKey = ObjectIdentifier(conn)
         Task {
             let result = await NetClient.fetch(request, on: NetClient.media)
             self.queue.async {
+                guard self.connections[connKey] != nil else { return }
                 // 直播 CDN 常把 m3u8 302 到另一个节点；跳转后的节点是 PCDN 就放弃这条线路。
                 guard let (data, response) = result, response.statusCode == 200,
                     let finalURL = response.url, CDNPolicy.isAllowedMediaHost(finalURL)
@@ -337,6 +345,12 @@ final class LoopbackServer: @unchecked Sendable {
                     }
                     if response.expectedContentLength >= 0 {
                         head += "Content-Length: \(response.expectedContentLength)\r\n"
+                        let expected = Int(response.expectedContentLength)
+                        if expected > 0, expected <= MediaCache.maxEntryBytes,
+                            tap != nil || (cacheKey != nil && state.contentRange != nil)
+                        {
+                            state.captured.reserveCapacity(expected)
+                        }
                     } else {
                         // 没有长度却保持连接：AVPlayer 不知道这一段结束了，会一直等到超时，直播就卡死。
                         state.chunked = true

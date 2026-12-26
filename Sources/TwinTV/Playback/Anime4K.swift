@@ -60,9 +60,7 @@ enum Anime4K {
     /// 读取 Resources/anime4k/<名字>.glsl（开发时回退到仓库里的 Support/Anime4K）。
     static func source(named name: String) -> String? {
         let bundled = Bundle.main.resourceURL?.appendingPathComponent("anime4k/\(name).glsl")
-        let repo = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Support/Anime4K/\(name).glsl")
+        let repo = ResourcePaths.development?.appendingPathComponent("Anime4K/\(name).glsl")
         for url in [bundled, repo].compactMap({ $0 }) {
             if let text = try? String(contentsOf: url, encoding: .utf8) { return text }
         }
@@ -111,7 +109,8 @@ enum Anime4K {
                 return nil
             }
         }
-        return stack.last.map { Int($0.rounded()) }
+        guard stack.count == 1, let value = stack.first else { return nil }
+        return Int(exactly: value.rounded())
     }
 
     // MARK: - 翻译成 Metal
@@ -185,10 +184,20 @@ final class Anime4KPipeline {
 
     let device: MTLDevice
     private let groups: [(passes: [CompiledPass], upscale: Bool)]
-    private var textures: [String: MTLTexture] = [:]
+    private enum Slot: Hashable {
+        case temporary(String)
+        case output(Int)
+    }
 
-    init?(device: MTLDevice, mode: Anime4K.Mode, highQuality: Bool) {
+    private var textures: [Slot: MTLTexture] = [:]
+    private let textureBudget: UInt64
+    private(set) var allocatedBytes: UInt64 = 0
+
+    init?(device: MTLDevice, mode: Anime4K.Mode, highQuality: Bool, textureBudget: UInt64? = nil) {
         self.device = device
+        // Leave space for the decoder, display, and the rest of the system.
+        let recommended = device.recommendedMaxWorkingSetSize
+        self.textureBudget = textureBudget ?? (recommended > 0 ? recommended / 4 : UInt64(device.maxBufferLength))
         var groups: [(passes: [CompiledPass], upscale: Bool)] = []
         for (file, upscale) in Anime4K.chain(mode: mode, highQuality: highQuality) {
             guard let text = Anime4K.source(named: file) else { return nil }
@@ -204,6 +213,7 @@ final class Anime4KPipeline {
                     return nil
                 }
             }
+            guard !compiled.isEmpty else { return nil }
             groups.append((compiled, upscale))
         }
         self.groups = groups
@@ -211,20 +221,29 @@ final class Anime4KPipeline {
 
     /// 处理一帧：input 为当前画面；viewWidth 为显示区域的像素宽度（已经不比画面小时跳过放大组）。
     /// 返回最终画面纹理（RGBA16F）。
-    func encode(input: MTLTexture, viewPixelWidth: Int, commands: MTLCommandBuffer) -> MTLTexture {
+    func encode(input: MTLTexture, viewPixelWidth: Int, commands: MTLCommandBuffer) -> MTLTexture? {
         var main = input
-        for group in groups {
+        var used: Set<Slot> = []
+        for (index, group) in groups.enumerated() {
             if group.upscale, Double(viewPixelWidth) < Double(main.width) * 1.2 { continue }
             var named: [String: MTLTexture] = ["MAIN": main]
             for compiled in group.passes {
                 let pass = compiled.pass
                 let sizes = named.mapValues { ($0.width, $0.height) }
-                guard let w = Anime4K.evaluate(pass.width, sizes: sizes), let h = Anime4K.evaluate(pass.height, sizes: sizes),
-                    w > 0, h > 0, let encoder = commands.makeComputeCommandEncoder()
-                else { continue }
-                // 输出纹理按“组内 pass 名”复用；MAIN 的输出单独起名，避免读写同一张纹理。
-                let key = "\(ObjectIdentifier(compiled.state).hashValue)"
-                let out = texture(key, width: w, height: h)
+                // Each group reads only MAIN from the previous group. Reuse its
+                // intermediate surfaces after the corresponding encoder has ended.
+                let name = pass.save.isEmpty ? "MAIN" : pass.save
+                let slot: Slot = name == "MAIN" ? .output(index) : .temporary(name)
+                guard let w = Anime4K.evaluate(pass.width, sizes: sizes),
+                      let h = Anime4K.evaluate(pass.height, sizes: sizes),
+                      pass.binds.allSatisfy({ named[$0] != nil }),
+                      let out = texture(slot, width: w, height: h),
+                      !pass.binds.contains(where: { named[$0] === out }),
+                      let encoder = commands.makeComputeCommandEncoder() else {
+                    releaseTextures()
+                    return nil
+                }
+                used.insert(slot)
                 encoder.setComputePipelineState(compiled.state)
                 for (i, bind) in pass.binds.enumerated() {
                     encoder.setTexture(named[bind] ?? main, index: i)
@@ -235,20 +254,37 @@ final class Anime4KPipeline {
                 encoder.dispatchThreads(
                     MTLSize(width: w, height: h, depth: 1), threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1))
                 encoder.endEncoding()
-                named[pass.save.isEmpty ? "MAIN" : pass.save] = out
+                named[name] = out
             }
             main = named["MAIN"] ?? main
+        }
+        if textures.count > used.count {
+            for key in textures.keys.filter({ !used.contains($0) }) { discard(key) }
         }
         return main
     }
 
-    private func texture(_ key: String, width: Int, height: Int) -> MTLTexture {
-        if let t = textures[key], t.width == width, t.height == height { return t }
+    func releaseTextures() {
+        textures.removeAll()
+        allocatedBytes = 0
+    }
+
+    private func discard(_ slot: Slot) {
+        if let old = textures.removeValue(forKey: slot) { allocatedBytes -= UInt64(old.allocatedSize) }
+    }
+
+    private func texture(_ slot: Slot, width: Int, height: Int) -> MTLTexture? {
+        guard (1...16_384).contains(width), (1...16_384).contains(height) else { return nil }
+        if let t = textures[slot], t.width == width, t.height == height { return t }
+        discard(slot)
+        let available = textureBudget - allocatedBytes
+        guard UInt64(width * height * 8) <= available else { return nil }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
         desc.usage = [.shaderRead, .shaderWrite]
         desc.storageMode = .private
-        let t = device.makeTexture(descriptor: desc)!
-        textures[key] = t
+        guard let t = device.makeTexture(descriptor: desc), t.allocatedSize <= available else { return nil }
+        textures[slot] = t
+        allocatedBytes += UInt64(t.allocatedSize)
         return t
     }
 }

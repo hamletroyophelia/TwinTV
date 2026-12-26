@@ -26,6 +26,7 @@ final class Anime4KView: NSView {
     private weak var player: AVPlayer?
     /// 播放器换了视频（currentItem 变化）时重新挂上视频输出。
     private var itemObservation: NSKeyValueObservation?
+    private var playStateObservation: NSKeyValueObservation?
     private var output: AVPlayerItemVideoOutput?
     private weak var outputItem: AVPlayerItem?
     private var link: CADisplayLink?
@@ -38,6 +39,7 @@ final class Anime4KView: NSView {
     private var pipelineKey = ""
     private var lastBuffer: CVPixelBuffer?
     private var busy = false
+    private var outputRevision = 0
     private var loggedWidth = 0
 
     /// 实际是否在工作（供 AI 超分 / 插帧让位）。
@@ -50,8 +52,8 @@ final class Anime4KView: NSView {
         autoresizingMask = [.width, .height]
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
-        metalLayer.isOpaque = true
-        metalLayer.backgroundColor = NSColor.black.cgColor
+        metalLayer.isOpaque = false
+        metalLayer.backgroundColor = NSColor.clear.cgColor
         layer = metalLayer
         isHidden = true
         for name in [PlayerHDRState.changed, PlayerContentInfo.changed] {
@@ -70,17 +72,29 @@ final class Anime4KView: NSView {
         }
     }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private func updateDisplayLinkPause() {
+        guard let link else { return }
+        let base = RenderGovernor.decision(.anime4k, for: self)
+        let playing = player?.timeControlStatus == .playing
+        let shouldRun = base.run && (playing || lastBuffer == nil)
+        RenderGovernor.apply(RenderDecision(run: shouldRun, maxFPS: base.maxFPS), to: link)
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         // 进了窗口（可能是被挡住的窗口）：先按当前的电量 / 发热重新配置，再按可见性决定。
         reconfigure()
-        RenderGovernor.apply(RenderGovernor.decision(.anime4k, for: self), to: link)
+        updateDisplayLinkPause()
     }
 
     @objc private func renderConditionsChanged() {
         Task { @MainActor in
             self.reconfigure()
-            RenderGovernor.apply(RenderGovernor.decision(.anime4k, for: self), to: self.link)
+            self.updateDisplayLinkPause()
         }
     }
 
@@ -94,11 +108,15 @@ final class Anime4KView: NSView {
         itemObservation = player.observe(\.currentItem, options: [.new]) { [weak self] _, _ in
             Task { @MainActor in self?.reconfigure() }
         }
+        playStateObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] _, _ in
+            Task { @MainActor in self?.updateDisplayLinkPause() }
+        }
         reconfigure()
     }
 
     func detach() {
         itemObservation = nil
+        playStateObservation = nil
         stop()
         player = nil
     }
@@ -158,7 +176,9 @@ final class Anime4KView: NSView {
         let link = displayLink(target: self, selector: #selector(tick))
         link.add(to: .main, forMode: .common)
         self.link = link
-        RenderGovernor.apply(RenderGovernor.decision(.anime4k, for: self), to: link)
+        updateDisplayLinkPause()
+        // A hidden view can suspend its own display link. The backing layer
+        // remains transparent until the first processed frame is presented.
         isHidden = false
         setRunning(true)
         needsLayout = true
@@ -173,20 +193,25 @@ final class Anime4KView: NSView {
         desc.vertexFunction = vertex
         desc.fragmentFunction = fragment
         desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-        present = try? device.makeRenderPipelineState(descriptor: desc)
-        CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache)
+        guard let state = try? device.makeRenderPipelineState(descriptor: desc),
+              CVMetalTextureCacheCreate(nil, nil, device, nil, &textureCache) == kCVReturnSuccess,
+              textureCache != nil else { return }
+        present = state
         self.device = device
         self.queue = queue
         metalLayer.device = device
     }
 
     private func stopOutput() {
+        outputRevision &+= 1
         link?.invalidate()
         link = nil
         if let output, let outputItem { outputItem.remove(output) }
         output = nil
         outputItem = nil
         lastBuffer = nil
+        pipeline?.releaseTextures()
+        if let textureCache { CVMetalTextureCacheFlush(textureCache, 0) }
     }
 
     private func stop() {
@@ -213,6 +238,7 @@ final class Anime4KView: NSView {
         guard let buffer else { return }
         lastBuffer = buffer
         render(buffer)
+        if player?.timeControlStatus != .playing { updateDisplayLinkPause() }
     }
 
     private func render(_ buffer: CVPixelBuffer) {
@@ -225,7 +251,11 @@ final class Anime4KView: NSView {
         guard let cvTexture, let input = CVMetalTextureGetTexture(cvTexture) else { return }
 
         let viewPixels = Int(metalLayer.drawableSize.width)
-        let result = pipeline.encode(input: input, viewPixelWidth: viewPixels, commands: commands)
+        guard let result = pipeline.encode(input: input, viewPixelWidth: viewPixels, commands: commands) else {
+            // Exhausted GPU memory must not interrupt playback or leave a frozen frame.
+            stop()
+            return
+        }
         if result.width != loggedWidth {
             loggedWidth = result.width
             NSLog("[Anime4K] %dx%d → %dx%d（显示宽 %d px）", w, h, result.width, result.height, viewPixels)
@@ -249,9 +279,16 @@ final class Anime4KView: NSView {
         commands.present(drawable)
         busy = true
         let pinned = CVMetalTexturePin(texture: cvTexture)
-        commands.addCompletedHandler { [weak self] _ in
+        let revision = outputRevision
+        commands.addCompletedHandler { [weak self] completed in
             _ = pinned
-            Task { @MainActor in self?.busy = false }
+            let succeeded = completed.status == .completed
+            Task { @MainActor in
+                guard let self else { return }
+                self.busy = false
+                guard self.outputRevision == revision, self.running else { return }
+                if !succeeded { self.stop() }
+            }
         }
         commands.commit()
     }

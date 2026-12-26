@@ -21,7 +21,7 @@ extension EnvironmentValues {
 }
 
 /// YouTube 独立频道主页（与 B 站 `UpSpaceView` 对齐）：
-/// 顶部展示频道横幅、头像、名称、Handle、订阅数与视频数、可展开简介与原生应用内订阅按钮，下方展示视频网格、播单与社区帖子。
+/// 顶部展示频道横幅、头像、名称、Handle、订阅数与视频数、可展开简介与本机关注按钮，下方展示视频、播单与社区帖子入口。
 struct YouTubeChannelView: View {
     enum Tab: String, CaseIterable, Hashable {
         case videos, playlists, posts
@@ -41,7 +41,7 @@ struct YouTubeChannelView: View {
     @State private var info: YouTubeChannelInfo?
     @State private var tab: Tab = .videos
     @State private var feed: FeedPresenter?
-    @State private var postFeed: CommunityPostPresenter?
+    @State private var account = YouTubeAccount.shared
     @State private var playlists: [YouTubePlaylist] = []
     @State private var playlistsLoaded = false
     @State private var playlistsLoading = false
@@ -50,7 +50,8 @@ struct YouTubeChannelView: View {
     @State private var selectedPlaylist: YouTubePlaylist?
     @State private var playlistFeed: FeedPresenter?
     @State private var playAllHovered = false
-    @State private var subscribed = false
+    @State private var playlistRequest = 0
+    private var subscribed: Bool { YouTubeLibrary.shared.contains(route.id, in: .channels) }
     @State private var toggling = false
     @State private var toasts = TwinToastState()
 
@@ -100,7 +101,7 @@ struct YouTubeChannelView: View {
                 bio: info?.description ?? "",
                 stats: stats,
                 isFollowing: subscribed,
-                followTitle: subscribed ? "已订阅" : "订阅",
+                followTitle: subscribed ? "已在本机关注" : "本机关注",
                 followDisabled: toggling,
                 profileURL: profileURL,
                 onClose: onClose,
@@ -132,22 +133,28 @@ struct YouTubeChannelView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(TwinTheme.background)
         .twinToast(toasts)
-        .task(id: route.id) {
+        .task(id: "\(route.id)|\(account.sessionVersion)") {
+            feed?.cancel()
+            info = nil
             feed = .youtubeBrowse(route.id, params: YouTubeAPI.channelVideosParams)
-            postFeed = .youtubeChannel(route.id)
             resetPlaylists()
+            if tab == .playlists, account.dataAvailable { await loadPlaylists(reset: true) }
             do {
                 let fetched = try await YouTubeAPI.channelInfo(route.id)
                 guard !Task.isCancelled else { return }
                 info = fetched
-                subscribed = fetched.isSubscribed
             } catch {
-                guard !error.isCancellation else { return }
-                toasts.show(error.twinUserMessage, kind: .error)
+                // 视频网格已负责错误和重试。头部可用传入的频道名继续浏览。
+                return
             }
         }
-        .task(id: "\(route.id)|\(tab.rawValue)") {
-            if tab == .playlists, !playlistsLoaded {
+        .onDisappear {
+            feed?.cancel()
+            playlistFeed?.cancel()
+            playlistRequest += 1
+        }
+        .task(id: tab) {
+            if tab == .playlists, account.dataAvailable, !playlistsLoaded, feed != nil {
                 await loadPlaylists(reset: true)
             }
         }
@@ -164,19 +171,13 @@ struct YouTubeChannelView: View {
                 Spacer()
             }
         case .playlists:
-            playlistsSection
-        case .posts:
-            if let postFeed {
-                CommunityPostFeedView(
-                    presenter: postFeed,
-                    onSelectVideo: onSelect,
-                    topPadding: TwinSpacing.s,
-                    emptyMessage: "该频道暂无社区图文帖子"
-                )
-                .id(ObjectIdentifier(postFeed))
+            if account.dataAvailable {
+                playlistsSection
             } else {
-                Spacer()
+                YouTubeAccessNotice(message: "查看频道播单需要连接 YouTube Data API。", path: "channel/\(route.id)/playlists")
             }
+        case .posts:
+            YouTubeAccessNotice(message: "社区帖子和回复请前往频道的帖子页查看。", path: "channel/\(route.id)/posts", offersSetup: false)
         }
     }
 
@@ -225,7 +226,7 @@ struct YouTubeChannelView: View {
                         }
                         .buttonStyle(.twinCard)
                         .onAppear {
-                            if playlist.id == playlists.last?.id, playlistsContinuation != nil, !playlistsLoading {
+                            if playlist.id == playlists.last?.id, playlistsContinuation != nil, !playlistsLoading, playlistsError == nil {
                                 Task { await loadPlaylists(reset: false) }
                             }
                         }
@@ -239,6 +240,10 @@ struct YouTubeChannelView: View {
                     ProgressView()
                         .controlSize(.small)
                         .padding(.bottom, TwinSpacing.l)
+                } else if let playlistsError {
+                    TwinEmptyState(message: playlistsError, actionTitle: "重试") { Task { await loadPlaylists(reset: false) } }
+                } else if playlistsContinuation != nil {
+                    Button("加载更多播单") { Task { await loadPlaylists(reset: false) } }.padding(.bottom, TwinSpacing.l)
                 }
             }
             .twinScrollEdge()
@@ -250,6 +255,7 @@ struct YouTubeChannelView: View {
             Button {
                 withAnimation(TwinMotion.quick) {
                     selectedPlaylist = nil
+                    playlistFeed?.cancel()
                     playlistFeed = nil
                 }
             } label: {
@@ -315,7 +321,7 @@ struct YouTubeChannelView: View {
             }
             .buttonStyle(.twinPress)
             .onHover { playAllHovered = $0 }
-            .disabled(presenter.items.isEmpty)
+            .disabled(presenter.state == .loading || presenter.isRefreshing)
         }
         .padding(.horizontal, TwinSpacing.page)
         .padding(.top, TwinSpacing.s)
@@ -325,6 +331,8 @@ struct YouTubeChannelView: View {
     // MARK: - Actions
 
     private func resetPlaylists() {
+        playlistRequest += 1
+        playlistFeed?.cancel()
         playlists = []
         playlistsLoaded = false
         playlistsLoading = false
@@ -337,51 +345,32 @@ struct YouTubeChannelView: View {
     private func loadPlaylists(reset: Bool) async {
         guard !playlistsLoading else { return }
         if !reset, playlistsContinuation == nil { return }
+        playlistRequest += 1
+        let request = playlistRequest
+        let session = account.sessionVersion
         playlistsLoading = true
-        if reset {
-            playlistsError = nil
-            playlistsContinuation = nil
-        }
-        defer { playlistsLoading = false }
+        playlistsError = nil
+        defer { if request == playlistRequest { playlistsLoading = false } }
         let token = reset ? nil : playlistsContinuation
         do {
             let result = try await YouTubeAPI.channelPlaylists(route.id, continuation: token)
-            guard !Task.isCancelled else { return }
-            if reset {
-                playlists = result.items
-            } else {
-                let existing = Set(playlists.map(\.id))
-                playlists.append(contentsOf: result.items.filter { !existing.contains($0.id) })
+            guard !Task.isCancelled, request == playlistRequest, session == account.sessionVersion else { return }
+            if let token, result.continuation == token {
+                throw BiliError(message: "频道返回了重复页面，请稍后再试。", code: -1)
             }
+            if reset { playlists = [] }
+            var existing = Set(playlists.map(\.id))
+            playlists.append(contentsOf: result.items.filter { existing.insert($0.id).inserted })
             playlistsContinuation = result.continuation
             playlistsLoaded = true
         } catch {
-            guard !error.isCancellation else { return }
+            guard !error.isCancellation, request == playlistRequest, session == account.sessionVersion else { return }
             playlistsError = error.twinUserMessage
-            if !playlists.isEmpty {
-                toasts.show(error.twinUserMessage, kind: .error)
-            }
         }
     }
 
     private func openPlaylist(_ playlist: YouTubePlaylist) {
-        let box = YouTubePlaylistContinuation()
-        let playlistID = playlist.id
-        let presenter = FeedPresenter(unfiltered: true) { page, _ in
-            if page == 1 { await box.set(nil) }
-            let result = try await YouTubeAPI.playlistVideos(
-                playlistID,
-                continuation: page == 1 ? nil : await box.token
-            )
-            await box.set(result.continuation)
-            if page == 1, result.videos.isEmpty {
-                throw BiliError(message: result.notice ?? "该播单暂时没有可播放的视频", code: -1)
-            }
-            return FeedPresenter.FeedPage(
-                items: result.videos.map { VideoCardItem(youtube: $0) },
-                noMore: result.continuation == nil
-            )
-        }
+        let presenter = FeedPresenter.playlist(.youtube(playlist.id))
         withAnimation(TwinMotion.quick) {
             selectedPlaylist = playlist
             playlistFeed = presenter
@@ -389,20 +378,14 @@ struct YouTubeChannelView: View {
     }
 
     private func playAll(in playlist: YouTubePlaylist, presenter: FeedPresenter) {
-        let cards = presenter.items.filter { !$0.isAd }
-        guard let firstCard = cards.first else { return }
-        let queueItems = cards.compactMap { PlayQueueItem(card: $0) }
-        guard let firstQueued = queueItems.first else {
-            onSelect(firstCard)
+        let queue = PlayQueueStore.shared
+        guard let first = queue.startPlaylist(presenter.items, next: presenter.playlistNext) else {
+            toasts.show("没有可播放的视频，原清单已保留", kind: .error)
             return
         }
-        PlayQueueStore.shared.clear()
-        for item in queueItems {
-            PlayQueueStore.shared.append(item)
-        }
-        PlayQueueStore.shared.markPlaying(kind: firstQueued.kind)
-        toasts.show("已将「\(playlist.title)」的 \(queueItems.count) 个视频加入播放清单", kind: .success)
-        onSelect(firstCard)
+        let message = queue.filling ? "正在加载「\(playlist.title)」的后续视频" : "已加入 \(queue.items.count) 个视频"
+        toasts.show(message, kind: .success)
+        onSelect(first)
     }
 
     private func copyChannelLink() {
@@ -415,26 +398,21 @@ struct YouTubeChannelView: View {
     private func toggleSubscribe() {
         guard !toggling else { return }
         let next = !subscribed
-        subscribed = next
+        let session = account.sessionVersion
         toggling = true
         Task {
             defer { toggling = false }
+            guard account.sessionVersion == session else { return }
             do {
                 try await YouTubeAPI.setSubscribed(channelID: route.id, subscribe: next)
-                toasts.show(next ? "已订阅频道" : "已取消订阅", kind: .success)
+                toasts.show(next ? "已在本机关注频道" : "已取消本机关注", kind: .success)
             } catch {
-                subscribed = !next
                 if !error.isCancellation {
                     toasts.show(error.twinUserMessage, kind: .error)
                 }
             }
         }
     }
-}
-
-private actor YouTubePlaylistContinuation {
-    var token: String?
-    func set(_ t: String?) { token = t }
 }
 
 /// YouTube 频道播单网格卡片（对齐 `UpSpaceView` 的 `SpacePlaylistCard` 16:9 质感）。

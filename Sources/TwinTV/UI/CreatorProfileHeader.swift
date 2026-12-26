@@ -55,12 +55,68 @@ struct CreatorProfileHeader: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            heroBanner
-            identityRow
+            if bannerURL == nil && stats.isEmpty && bio.isEmpty && official.isEmpty && level == nil {
+                compactProfile
+            } else {
+                heroBanner
+                identityRow
+            }
         }
         .padding(.horizontal, TwinSpacing.page)
         .padding(.top, TwinSpacing.titleBar)
         .padding(.bottom, TwinSpacing.mPlus)
+    }
+
+    /// Public channel feeds have a name but no artwork. Leave room for another row of videos.
+    private var compactProfile: some View {
+        HStack(spacing: TwinSpacing.l) {
+            TwinBackButton(action: onClose)
+            portrait(size: 58)
+            VStack(alignment: .leading, spacing: TwinSpacing.xs) {
+                Text(platformLabel)
+                    .font(TwinFont.label)
+                    .foregroundStyle(TwinTheme.text(for: accent))
+                titleRow
+            }
+            Spacer(minLength: TwinSpacing.s)
+            if let profileURL {
+                if let onCopyLink {
+                    Button(action: onCopyLink) { Image(systemName: "link") }
+                        .buttonStyle(.borderless).twinIconLabel("复制主页链接")
+                }
+                Link(destination: profileURL) { Image(systemName: "safari") }
+                    .buttonStyle(.borderless).twinIconLabel("在浏览器中打开")
+            }
+            followButton
+        }
+        .font(TwinFont.videoTitle)
+        .padding(.vertical, TwinSpacing.m)
+        .padding(.horizontal, TwinSpacing.l)
+        .background {
+            RoundedRectangle(cornerRadius: TwinRadius.panel, style: .continuous)
+                .fill(LinearGradient(colors: [accent.opacity(0.09), TwinTheme.fill, .clear],
+                                     startPoint: .leading, endPoint: .trailing))
+        }
+    }
+
+    private func portrait(size: CGFloat) -> some View {
+        ZStack {
+            LinearGradient(colors: [accent.opacity(0.18), accent.opacity(0.04)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing)
+            let initials = name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(1).uppercased()
+            if !initials.isEmpty {
+                Text(initials)
+                    .font(.system(size: size * 0.46, weight: .bold, design: .rounded))
+                    .foregroundStyle(TwinTheme.text(for: accent))
+                    .lineLimit(1).minimumScaleFactor(0.6)
+            } else {
+                Image(systemName: "person.fill").foregroundStyle(.secondary)
+            }
+            RemoteImage(url: avatarURL, contentMode: .fill, width: 180)
+        }
+        .frame(width: size, height: size)
+        .clipShape(Circle())
+        .accessibilityHidden(true)
     }
 
     // MARK: - Hero Banner
@@ -226,10 +282,7 @@ struct CreatorProfileHeader: View {
                 .fill(TwinTheme.background)
                 .frame(width: 92, height: 92)
 
-            RemoteImage(url: avatarURL, contentMode: .fill, width: 180)
-                .background(TwinTheme.placeholder)
-                .frame(width: 84, height: 84)
-                .clipShape(Circle())
+            portrait(size: 84)
                 .overlay {
                     Circle()
                         .strokeBorder(

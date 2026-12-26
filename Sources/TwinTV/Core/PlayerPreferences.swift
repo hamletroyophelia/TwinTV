@@ -75,7 +75,9 @@ enum PlayerPreferences {
     static let chromeHideDelayKey = "player.chromeHideDelay"
     static let pipHidesAppKey = "player.pipHidesApp"
 
-    static var seekStep: Double { UserDefaults.standard.double(forKey: seekStepKey) }
+    static let seekSteps: [Double] = [5, 10, 15, 30, 60]
+    static func validSeekStep(_ value: Double) -> Double { seekSteps.contains(value) ? value : 10 }
+    static var seekStep: Double { validSeekStep(UserDefaults.standard.double(forKey: seekStepKey)) }
     static var volumeStep: Double { UserDefaults.standard.double(forKey: volumeStepKey) }
     /// 0 表示不自动隐藏。
     static var chromeHideDelay: Double { UserDefaults.standard.double(forKey: chromeHideDelayKey) }

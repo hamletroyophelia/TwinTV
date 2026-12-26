@@ -5,3 +5,15 @@ build/
 .claude/
 .env
 .env.*
+
+# Local signing identities and OAuth credentials
+*.p12
+*.pfx
+*.mobileprovision
+*.keychain-db
+client_secret*.json
+credentials*.json
+GoogleService-Info.plist
+*.dmg
+*.dSYM/
+.swiftpm/

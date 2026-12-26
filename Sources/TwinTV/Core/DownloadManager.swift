@@ -58,12 +58,27 @@ struct DownloadItem: Codable, Identifiable, Hashable, Sendable {
     /// 番剧 / 影视的集编号与 season 编号（普通视频为 nil）。可选是为了兼容旧的下载记录。
     var epID: UInt64?
     var seasonID: UInt64?
+    var sequence: Int?
 
     var isEpisode: Bool { epID != nil }
 
-    var progress: Double { total > 0 ? min(1, Double(received) / Double(total)) : 0 }
+    var progress: Double { total > 0 ? max(0, min(1, Double(received) / Double(total))) : 0 }
     var displayTitle: String { part.isEmpty || part == title ? title : "\(title) · \(part)" }
-    var fileURL: URL? { filePath.isEmpty ? nil : URL(fileURLWithPath: filePath) }
+    var fileURL: URL? { filePath.hasPrefix("/") ? URL(fileURLWithPath: filePath) : nil }
+    var hasLocalFile: Bool {
+        guard let url = fileURL, url.pathExtension.lowercased() == "mp4",
+              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+        else { return false }
+        return values.isRegularFile == true && values.isSymbolicLink != true && (values.fileSize ?? 0) > 0
+    }
+
+    var playbackCard: VideoCardItem {
+        var card = VideoCardItem(id: "dl-\(id)", cover: nil, title: title, author: author,
+                                 viewCount: "", danmakuCount: "", rightBottomBadge: "", reason: "", promotionMark: nil,
+                                 target: seasonID.map { .season(id: $0, epID: epID) } ?? .video(bvid: bvid))
+        card.downloadCID = cid
+        return card
+    }
 }
 
 @MainActor
@@ -80,6 +95,9 @@ final class DownloadManager {
     private(set) var items: [DownloadItem] = []
     @ObservationIgnored private var tasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var lastSave = Date.distantPast
+    @ObservationIgnored private var activeIDs = [String: UUID]()
+    @ObservationIgnored private var pendingCleanup = Set<String>()
+    private(set) var storageError: String?
     @ObservationIgnored private let storeURL: URL
     @ObservationIgnored private let partialDirectoryURL: URL
     @ObservationIgnored private let executor: Executor
@@ -90,7 +108,7 @@ final class DownloadManager {
     private static var supportDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.wiliwili.mac", isDirectory: true)
+        let dir = base.appendingPathComponent(ResourcePaths.storageIdentifier, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
@@ -102,7 +120,7 @@ final class DownloadManager {
     private nonisolated static var partialDirectory: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.wiliwili.mac", isDirectory: true)
+        let dir = base.appendingPathComponent(ResourcePaths.storageIdentifier, isDirectory: true)
             .appendingPathComponent("downloads-partial", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
@@ -111,7 +129,14 @@ final class DownloadManager {
     /// 某个任务留下的全部分片文件。
     private nonisolated static func partials(of id: String, in directory: URL = partialDirectory) -> [URL] {
         ((try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.lastPathComponent.hasPrefix(id + "-") }
+            .filter { $0.lastPathComponent.hasPrefix(id + "-") && isPartial($0) }
+    }
+
+    private nonisolated static func isPartial(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        return name.range(of: #"^(BV[0-9a-zA-Z]+|ep[0-9]+)-[0-9]+-[0-9]+(-[0-9]+)?-[va]\.(part|mp4)$"#,
+                          options: .regularExpression) != nil
+            && (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
     }
 
     private nonisolated static func removePartials(of id: String, in directory: URL = partialDirectory) {
@@ -129,9 +154,11 @@ final class DownloadManager {
         self.storeURL = resolvedStore
         self.partialDirectoryURL = resolvedPartial
         self.executor = executor ?? { item, onProgress, onStage in
-            try await Self.run(item, onProgress: onProgress, onStage: onStage)
+            try await Self.run(item, temp: resolvedPartial, onProgress: onProgress, onStage: onStage)
         }
-        let list = AtomicJSONStore.load([DownloadItem].self, from: resolvedStore, default: []).value
+        let loaded = AtomicJSONStore.load([DownloadItem].self, from: resolvedStore, default: [])
+        var seen = Set<String>()
+        let list = loaded.value.filter { seen.insert($0.id).inserted }
         if !list.isEmpty {
             items = list.map { item in
                 var item = item
@@ -141,7 +168,7 @@ final class DownloadManager {
                     item.error = ""
                 }
                 // 文件被移走或删掉的：标出来。
-                if item.state == .done, !FileManager.default.fileExists(atPath: item.filePath) {
+                if item.state == .done, !item.hasLocalFile {
                     item.state = .failed
                     item.error = "文件已不在原位置"
                 }
@@ -149,9 +176,14 @@ final class DownloadManager {
             }
         }
         // 清掉不属于任何未完成任务的分片（任务已删除、已完成，或旧版本留下的）。
+        if loaded.recoveredFromCorruption {
+            storageError = "下载记录损坏，未完成的分片已保留。"
+            return
+        }
+        guard FileManager.default.fileExists(atPath: resolvedStore.path) else { return }
         let unfinished = items.filter { $0.state != .done }.map { $0.id + "-" }
         for url in (try? FileManager.default.contentsOfDirectory(at: resolvedPartial, includingPropertiesForKeys: nil)) ?? []
-        where !unfinished.contains(where: { url.lastPathComponent.hasPrefix($0) }) {
+        where Self.isPartial(url) && !unfinished.contains(where: { url.lastPathComponent.hasPrefix($0) }) {
             try? FileManager.default.removeItem(at: url)
         }
     }
@@ -161,9 +193,24 @@ final class DownloadManager {
         lastSave = Date()
         let snapshot = items
         let url = storeURL
-        io.async {
-            try? AtomicJSONStore.save(snapshot, to: url)
+        io.async { [weak self] in
+            do { try AtomicJSONStore.save(snapshot, to: url) }
+            catch {
+                Task { @MainActor in self?.storageError = "下载记录保存失败，请检查磁盘空间和文件夹权限。" }
+            }
         }
+    }
+
+    func flush() { io.sync {} }
+
+    func checkFiles() {
+        var changed = false
+        for index in items.indices where items[index].state == .done && !items[index].hasLocalFile {
+            items[index].state = .failed
+            items[index].error = "文件已不在原位置"
+            changed = true
+        }
+        if changed { save() }
     }
 
     // MARK: - 查询
@@ -176,27 +223,38 @@ final class DownloadManager {
     /// 已下载完成且文件还在：播放时直接用它。
     func localFile(cid: UInt64) -> (item: DownloadItem, url: URL)? {
         guard let item = item(cid: cid), item.state == .done, let url = item.fileURL,
-            FileManager.default.fileExists(atPath: url.path)
+            item.hasLocalFile
         else { return nil }
         return (item, url)
     }
 
+    /// 离线选集只展示同一稿件或同一剧集的已完成文件，按原始分 P 编号排序。
+    func localSeries(cid: UInt64) -> [DownloadItem] {
+        guard let root = localFile(cid: cid)?.item else { return [] }
+        return items.filter { other in
+            guard other.state == .done else { return false }
+            let matches = root.isEpisode ? root.seasonID != nil && root.seasonID == other.seasonID
+                : !other.isEpisode && other.bvid == root.bvid
+            return matches && other.hasLocalFile
+        }.sorted { ($0.sequence ?? Int.max, $0.added, $0.cid) < ($1.sequence ?? Int.max, $1.added, $1.cid) }
+    }
+
     // MARK: - 操作
 
-    func enqueue(bvid: String, cid: UInt64, title: String, part: String = "", author: String = "", cover: String = "") {
+    func enqueue(bvid: String, cid: UInt64, title: String, part: String = "", author: String = "", cover: String = "", sequence: Int? = nil) {
         let id = "\(bvid)-\(cid)"
         if let existing = items.first(where: { $0.id == id }) {
             if existing.state == .failed || existing.state == .paused { resume(id) }
             return
         }
-        items.insert(DownloadItem(id: id, bvid: bvid, cid: cid, title: title, part: part, author: author, cover: cover), at: 0)
+        items.insert(DownloadItem(id: id, bvid: bvid, cid: cid, title: title, part: part, author: author, cover: cover, sequence: sequence), at: 0)
         save()
         pump()
     }
 
     /// 番剧 / 影视的一集。
     func enqueueEpisode(
-        seasonID: UInt64, epID: UInt64, cid: UInt64, bvid: String, seasonTitle: String, episodeTitle: String, cover: String
+        seasonID: UInt64, epID: UInt64, cid: UInt64, bvid: String, seasonTitle: String, episodeTitle: String, cover: String, sequence: Int? = nil
     ) {
         let id = "ep\(epID)-\(cid)"
         if let existing = items.first(where: { $0.id == id }) {
@@ -205,6 +263,7 @@ final class DownloadManager {
         }
         var item = DownloadItem(id: id, bvid: bvid, cid: cid, title: seasonTitle, part: episodeTitle, cover: cover)
         item.epID = epID
+        item.sequence = sequence
         item.seasonID = seasonID
         items.insert(item, at: 0)
         save()
@@ -223,9 +282,10 @@ final class DownloadManager {
 
     /// 暂停：停下任务，已下的部分保留，之后可以继续。
     func pause(_ id: String) {
+        guard let current = items.first(where: { $0.id == id }), [.queued, .downloading].contains(current.state) else { return }
         tasks[id]?.cancel()
-        tasks[id] = nil
-        if let i = items.firstIndex(where: { $0.id == id }), items[i].state != .done {
+        activeIDs[id] = nil
+        if let i = items.firstIndex(where: { $0.id == id }) {
             items[i].state = .paused
             items[i].error = ""
         }
@@ -234,18 +294,32 @@ final class DownloadManager {
     }
 
     /// 从列表移除；`deleteFile` 时把下载好的文件移到废纸篓（可以从废纸篓恢复）。
-    func remove(_ id: String, deleteFile: Bool) {
-        tasks[id]?.cancel()
-        tasks[id] = nil
-        if deleteFile, let url = items.first(where: { $0.id == id })?.fileURL,
-            FileManager.default.fileExists(atPath: url.path)
-        {
-            try? FileManager.default.trashItem(at: url, resultingItemURL: nil)
+    @discardableResult
+    func remove(_ id: String, deleteFile: Bool) -> Bool {
+        guard let item = items.first(where: { $0.id == id }), item.state != .merging else { return false }
+        if deleteFile, item.state == .done, let url = item.fileURL {
+            guard item.hasLocalFile, url.lastPathComponent.contains("[\(Self.fileIdentifier(item))]"),
+                  item.total <= 0 || Self.fileSize(url) == item.total else {
+                storageError = "原文件已移动或发生变化。请在访达中核对，或只移除记录。"
+                return false
+            }
+            do { try FileManager.default.trashItem(at: url, resultingItemURL: nil) }
+            catch {
+                storageError = "无法移到废纸篓，已保留下载记录。请检查文件权限。"
+                return false
+            }
+        }
+        activeIDs[id] = nil
+        if let task = tasks[id] {
+            pendingCleanup.insert(id)
+            task.cancel()
+        } else {
+            Self.removePartials(of: id, in: partialDirectoryURL)
         }
         items.removeAll { $0.id == id }
-        Self.removePartials(of: id, in: partialDirectoryURL)
         save()
         pump()
+        return true
     }
 
     func reveal(_ id: String) {
@@ -254,14 +328,15 @@ final class DownloadManager {
     }
 
     /// 已完成的总大小。
-    var completedBytes: Int64 { items.filter { $0.state == .done }.reduce(0) { $0 + $1.total } }
+    var completedBytes: Int64 {
+        items.filter { $0.state == .done }.reduce(0) { DownloadSpace.sum($0, $1.total) }
+    }
 
     // MARK: - 执行
 
     /// 有空位就开始排队中的任务。
     private func pump() {
-        let running = items.filter { $0.state == .downloading || $0.state == .merging }.count
-        var free = DownloadSettings.concurrent - running
+        var free = DownloadSettings.concurrent - tasks.count
         for item in items.reversed() where free > 0 && item.state == .queued && tasks[item.id] == nil {
             free -= 1
             start(item)
@@ -277,24 +352,30 @@ final class DownloadManager {
         let id = item.id
         update(id) { $0.state = .downloading }
         let exec = executor
+        let token = UUID()
+        activeIDs[id] = token
         tasks[id] = Task { [weak self] in
+            guard let self else { return }
+            defer { self.finishedTask(id) }
             do {
                 let result = try await exec(item, { received, total in
-                    Task { @MainActor in
-                        self?.update(id) {
+                    Task { @MainActor [self] in
+                        guard self.activeIDs[id] == token else { return }
+                        self.update(id) {
                             $0.received = received
                             $0.total = total
                         }
                     }
                 }, { name in
-                    Task { @MainActor in
-                        self?.update(id) {
+                    Task { @MainActor [self] in
+                        guard self.activeIDs[id] == token else { return }
+                        self.update(id) {
                             $0.qualityName = name
                             if name == "合并中" { $0.state = .merging }
                         }
                     }
                 })
-                guard let self, !Task.isCancelled else { return }
+                guard self.activeIDs[id] == token else { return }
                 self.update(id) {
                     $0.state = .done
                     $0.filePath = result.file.path
@@ -303,17 +384,23 @@ final class DownloadManager {
                     $0.received = result.bytes
                 }
             } catch {
-                guard let self, !Task.isCancelled, !error.isCancellation else { return }
+                guard self.activeIDs[id] == token else { return }
                 self.update(id) {
-                    $0.state = .failed
-                    $0.error = error.twinUserMessage
+                    $0.state = error.isCancellation ? .paused : .failed
+                    $0.error = error.isCancellation ? "" : DownloadSpace.message(for: error)
                 }
             }
-            guard let self else { return }
-            self.tasks[id] = nil
-            self.save()
-            self.pump()
         }
+    }
+
+    // Keep the slot until old URLSession file handles have closed. Rapid pause/resume can
+    // otherwise append two responses to the same partial file.
+    private func finishedTask(_ id: String) {
+        tasks[id] = nil
+        activeIDs[id] = nil
+        if pendingCleanup.remove(id) != nil { Self.removePartials(of: id, in: partialDirectoryURL) }
+        save()
+        pump()
     }
 
     struct Result: Sendable {
@@ -329,26 +416,28 @@ final class DownloadManager {
 
     /// 一个任务的全过程：取流地址 → 下载视频流与音频流 → 封装成 MP4。在后台执行。
     private nonisolated static func run(
-        _ item: DownloadItem, onProgress: @escaping @Sendable (Int64, Int64) -> Void,
+        _ item: DownloadItem, temp: URL, onProgress: @escaping @Sendable (Int64, Int64) -> Void,
         onStage: @escaping @Sendable (String) -> Void
     ) async throws -> Result {
+        guard item.cid > 0, item.id.range(of: #"^(BV[A-Za-z0-9]+|ep[0-9]+)-[0-9]+$"#, options: .regularExpression) != nil
+        else { throw DownloadError(message: "下载任务编号无效，请重新添加。") }
+        try Task.checkCancellation()
         // 每次（包括续传）都重新取地址：CDN 地址带有效期，旧地址过期后拿不到数据。
         let referer: String
         let playURL: PlayURL
         if let epID = item.epID {
             referer = "https://www.bilibili.com/bangumi/play/ep\(epID)"
             playURL = try await BiliAPI.getSeasonURL(cid: item.cid)
-            // 不绕过版权保护：加密的流不下载；只有试看片段的集（没买 / 不是大会员）也不下载。
-            if playURL.isDRM { throw DownloadError(message: "这一集受版权保护（DRM），无法下载") }
-            if playURL.isPreview { throw DownloadError(message: "这一集当前账号只能试看，无法下载") }
         } else {
             referer = "https://www.bilibili.com/video/\(item.bvid)"
             playURL = try await BiliAPI.getVideoURL(bvid: item.bvid, cid: item.cid)
         }
+        try Task.checkCancellation()
+        if playURL.isDRM { throw DownloadError(message: "视频受版权保护（DRM），无法下载") }
+        if playURL.isPreview { throw DownloadError(message: "当前账号只能试看，无法下载") }
         let headers = PlaybackSession.cdnHeaders(referer: referer)
         let folder = DownloadSettings.folder
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let temp = partialDirectory
 
         // 老视频：只有整段 MP4。
         guard let dash = playURL.dash, !dash.video.isEmpty else {
@@ -360,10 +449,10 @@ final class DownloadManager {
             let name = playURL.qualityName(playURL.quality)
             onStage(name)
             let whole = temp.appendingPathComponent("\(item.id)-\(playURL.quality)-0-v.part")
-            for url in partials(of: item.id) where url != whole { try? FileManager.default.removeItem(at: url) }
+            for url in partials(of: item.id, in: temp) where url != whole { try? FileManager.default.removeItem(at: url) }
             try await fetch(urls, headers: headers, to: whole) { onProgress($0, $1) }
-            let dest = destination(for: item, in: folder)
-            try FileManager.default.moveItem(at: whole, to: dest)
+            try Task.checkCancellation()
+            let dest = try commit(whole, for: item, in: folder)
             return Result(file: dest, quality: name, bytes: fileSize(dest))
         }
 
@@ -387,7 +476,7 @@ final class DownloadManager {
         let stem = "\(item.id)-\(quality)-\(video.codecid)"
         let videoTemp = temp.appendingPathComponent("\(stem)-v.part")
         let audioTemp = temp.appendingPathComponent("\(stem)-a.part")
-        for url in partials(of: item.id) where url != videoTemp && url != audioTemp { try? FileManager.default.removeItem(at: url) }
+        for url in partials(of: item.id, in: temp) where url != videoTemp && url != audioTemp { try? FileManager.default.removeItem(at: url) }
 
         // 进度：两路流合在一起算。音频大小未知前先只看视频。
         let progress = ProgressBox()
@@ -412,7 +501,10 @@ final class DownloadManager {
         try Task.checkCancellation()
 
         onStage("合并中")
-        let dest = destination(for: item, in: folder)
+        let needed = DownloadSpace.sum(fileSize(videoTemp), fileSize(audioTemp))
+        try DownloadSpace.check(needed, available: DownloadSpace.available(at: folder))
+        let staging = folder.appendingPathComponent(".TwinTV-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: staging) }
         // AVFoundation 按扩展名认格式：封装前把分片改名为 .mp4（同一目录内改名，不复制数据）。
         let videoFile = videoTemp.deletingPathExtension().appendingPathExtension("mp4")
         let audioFile = audioTemp.deletingPathExtension().appendingPathExtension("mp4")
@@ -422,15 +514,15 @@ final class DownloadManager {
             try? FileManager.default.removeItem(at: audioFile)
             try FileManager.default.moveItem(at: audioTemp, to: audioFile)
         }
-        do {
-            try await mux(video: videoFile, audio: audio == nil ? nil : audioFile, to: dest)
-        } catch {
-            // 封装失败多半是分片损坏：删掉，下次重试从头下。
-            try? FileManager.default.removeItem(at: dest)
-            removePartials(of: item.id)
-            throw error
+        defer {
+            // Leave valid completed streams available for a retry after a cancelled merge or a full disk.
+            try? FileManager.default.moveItem(at: videoFile, to: videoTemp)
+            if audio != nil { try? FileManager.default.moveItem(at: audioFile, to: audioTemp) }
         }
-        removePartials(of: item.id)
+        try await mux(video: videoFile, audio: audio == nil ? nil : audioFile, to: staging)
+        try Task.checkCancellation()
+        let dest = try commit(staging, for: item, in: folder)
+        removePartials(of: item.id, in: temp)
         return Result(file: dest, quality: name, bytes: fileSize(dest))
     }
 
@@ -438,20 +530,38 @@ final class DownloadManager {
         ((try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber)?.int64Value ?? 0
     }
 
-    /// “标题 - 分P [BV号].mp4”，去掉文件名里不能用的字符；重名时加序号。
-    private nonisolated static func destination(for item: DownloadItem, in folder: URL) -> URL {
-        var name = item.displayTitle.replacingOccurrences(of: " · ", with: " - ")
-        for bad in ["/", ":", "\\", "\n", "\r", "\t"] { name = name.replacingOccurrences(of: bad, with: " ") }
-        name = String(name.trimmingCharacters(in: .whitespaces).prefix(80))
-        if name.isEmpty { name = item.bvid }
-        let base = "\(name) [\(item.bvid)]"
-        var url = folder.appendingPathComponent(base + ".mp4")
-        var n = 2
-        while FileManager.default.fileExists(atPath: url.path) {
-            url = folder.appendingPathComponent("\(base) \(n).mp4")
-            n += 1
+    private nonisolated static func fileIdentifier(_ item: DownloadItem) -> String {
+        if let ep = item.epID { return "ep\(ep)" }
+        let value = item.bvid.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        return value.isEmpty ? "cid\(item.cid)" : String(value.prefix(32))
+    }
+
+    /// Move only into an unused name. A second download or a Finder copy can win the race
+    /// between selecting a name and the move. Never remove that other file.
+    nonisolated static func commit(_ file: URL, for item: DownloadItem, in folder: URL) throws -> URL {
+        guard fileSize(file) > 0 else { throw DownloadError(message: "下载文件为空，请重试。") }
+        let raw = item.displayTitle.replacingOccurrences(of: " · ", with: " - ")
+        var name = ""
+        for character in raw {
+            let text = String(character)
+            if name.utf8.count + text.utf8.count > 176 { break }
+            name += text.rangeOfCharacter(from: .controlCharacters.union(CharacterSet(charactersIn: "/:\\"))) == nil ? text : " "
         }
-        return url
+        name = name.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        let identifier = fileIdentifier(item)
+        if name.isEmpty { name = identifier }
+        let base = "\(name) [\(identifier)]"
+        let fm = FileManager.default
+        for n in 1...10000 {
+            let suffix = n == 1 ? "" : " \(n)"
+            let dest = folder.appendingPathComponent(base + suffix + ".mp4")
+            if fm.fileExists(atPath: dest.path) { continue }
+            do {
+                try fm.moveItem(at: file, to: dest)
+                return dest
+            } catch CocoaError.fileWriteFileExists { continue }
+        }
+        throw DownloadError(message: "同名文件过多，请更换保存位置。")
     }
 
     /// 依次尝试各个 CDN 地址，把整个文件下载到 `file`；`file` 已有内容时从那里续传。
@@ -471,6 +581,7 @@ final class DownloadManager {
                 throw CancellationError()
             } catch {
                 if Task.isCancelled { throw CancellationError() }
+                if DownloadSpace.isFull(error) { throw error }
                 lastError = error
             }
         }
@@ -488,14 +599,13 @@ final class DownloadManager {
         try target.insertTimeRange(CMTimeRange(start: .zero, duration: videoDuration), of: videoTrack, at: .zero)
         if let audio {
             let audioAsset = AVURLAsset(url: audio)
-            if let audioTrack = try await audioAsset.loadTracks(withMediaType: .audio).first,
+            guard let audioTrack = try await audioAsset.loadTracks(withMediaType: .audio).first,
                 let audioTarget = composition.addMutableTrack(
                     withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)
-            {
-                let audioDuration = try await audioAsset.load(.duration)
-                try audioTarget.insertTimeRange(
-                    CMTimeRange(start: .zero, duration: min(audioDuration, videoDuration)), of: audioTrack, at: .zero)
-            }
+            else { throw DownloadError(message: "下载的音频流无法读取，请重新下载。") }
+            let audioDuration = try await audioAsset.load(.duration)
+            try audioTarget.insertTimeRange(
+                CMTimeRange(start: .zero, duration: min(audioDuration, videoDuration)), of: audioTrack, at: .zero)
         }
         guard let export = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
             throw DownloadError(message: "无法创建导出会话")
@@ -525,142 +635,12 @@ private final class ProgressBox: @unchecked Sendable {
     var received: Int64 {
         lock.lock()
         defer { lock.unlock() }
-        return video.0 + audio.0
+        return DownloadSpace.sum(video.0, audio.0)
     }
 
     var total: Int64 {
         lock.lock()
         defer { lock.unlock() }
-        return video.1 + audio.1
-    }
-}
-
-/// 一次可续传的下载：文件已有 N 字节就带 `Range: bytes=N-` 请求，把收到的数据追加到文件末尾。
-/// - 206：服务器接受了续传，追加；200：服务器不支持或忽略了 Range，清空文件从头写；
-/// - 416：请求的起点已经在文件末尾之后，说明这个文件之前就下完了，直接算成功。
-/// 取消（暂停）时已写入的数据留在文件里。
-private final class RangeDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let destination: URL
-    private let progress: @Sendable (Int64, Int64) -> Void
-    private var continuation: CheckedContinuation<Void, Error>?
-    private let lock = NSLock()
-    private var handle: FileHandle?
-    private var written: Int64 = 0
-    private var total: Int64 = 0
-    private var failure: Error?
-    private var lastReport = Date.distantPast
-
-    private init(destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) {
-        self.destination = destination
-        self.progress = progress
-    }
-
-    static func run(_ request: URLRequest, to destination: URL, progress: @escaping @Sendable (Int64, Int64) -> Void) async throws {
-        let existing = ((try? FileManager.default.attributesOfItem(atPath: destination.path)[.size]) as? NSNumber)?.int64Value ?? 0
-        var request = request
-        if existing > 0 { request.setValue("bytes=\(existing)-", forHTTPHeaderField: "Range") }
-        let delegate = RangeDownload(destination: destination, progress: progress)
-        delegate.written = existing
-        let config = NetClient.configuration(.download)
-        // 串行的委托队列：响应、数据、完成按顺序到，写文件不需要再加锁。
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 1
-        let session = URLSession(configuration: config, delegate: delegate, delegateQueue: queue)
-        defer { session.finishTasksAndInvalidate() }
-        let task = session.dataTask(with: request)
-        try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-                delegate.lock.lock()
-                delegate.continuation = cont
-                delegate.lock.unlock()
-                task.resume()
-            }
-        } onCancel: {
-            task.cancel()
-        }
-    }
-
-    private func finish(_ result: Swift.Result<Void, Error>) {
-        try? handle?.close()
-        handle = nil
-        lock.lock()
-        let cont = continuation
-        continuation = nil
-        lock.unlock()
-        cont?.resume(with: result)
-    }
-
-    /// 已经下完的标记：416 时不写任何数据，直接成功。
-    private var alreadyComplete = false
-
-    func urlSession(
-        _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        switch status {
-        case 206:
-            total = written + max(0, response.expectedContentLength)
-        case 200:
-            // 服务器没按 Range 给：从头写。
-            written = 0
-            total = max(0, response.expectedContentLength)
-            try? FileManager.default.removeItem(at: destination)
-        case 416 where written > 0:
-            alreadyComplete = true
-            completionHandler(.cancel)
-            return
-        default:
-            failure = DownloadManager.DownloadError(message: "服务器拒绝了下载（HTTP \(status)）")
-            completionHandler(.cancel)
-            return
-        }
-        if !FileManager.default.fileExists(atPath: destination.path) {
-            FileManager.default.createFile(atPath: destination.path, contents: nil)
-        }
-        do {
-            let handle = try FileHandle(forWritingTo: destination)
-            try handle.seekToEnd()
-            self.handle = handle
-            completionHandler(.allow)
-        } catch {
-            failure = error
-            completionHandler(.cancel)
-        }
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        guard let handle else { return }
-        do {
-            try handle.write(contentsOf: data)
-            written += Int64(data.count)
-        } catch {
-            // 磁盘满等：停下来报错，已写的部分留着。
-            failure = error
-            dataTask.cancel()
-            return
-        }
-        // 每 0.25 秒报一次，避免界面刷新过密。
-        let now = Date()
-        guard now.timeIntervalSince(lastReport) > 0.25 else { return }
-        lastReport = now
-        progress(written, max(total, written))
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        if alreadyComplete {
-            progress(written, written)
-            finish(.success(()))
-        } else if let failure {
-            finish(.failure(failure))
-        } else if let error {
-            finish(.failure((error as? URLError)?.code == .cancelled ? CancellationError() : error))
-        } else if total > 0, written < total {
-            // 连接提前断开：报错，下次从 written 处续传。
-            finish(.failure(DownloadManager.DownloadError(message: "连接中断，可继续下载")))
-        } else {
-            progress(written, max(total, written))
-            finish(.success(()))
-        }
+        return DownloadSpace.sum(video.1, audio.1)
     }
 }

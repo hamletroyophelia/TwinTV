@@ -182,14 +182,6 @@ final class HoldToSpeedMonitor {
             switch target {
             case .bilibili(let c) where c.hasSubtitles:
                 c.toggleSubtitles()
-            case .youtube(let c) where !c.captionTracks.isEmpty:
-                if c.captionCode != nil {
-                    c.setCaption(nil)
-                } else if let t = c.captionTracks.first(where: { $0.code.hasPrefix("zh") })
-                    ?? c.captionTracks.first(where: { $0.code.hasPrefix("en") }) ?? c.captionTracks.first
-                {
-                    c.setCaption(t.code)
-                }
             default:
                 return false
             }
@@ -224,8 +216,7 @@ final class HoldToSpeedMonitor {
         switch target {
         case .bilibili:
             NotificationCenter.default.post(name: .twinShowPlayerChrome, object: nil)
-        case .youtube(let c):
-            c.onUserActivity?()
+        case .youtube: break
         }
     }
 }

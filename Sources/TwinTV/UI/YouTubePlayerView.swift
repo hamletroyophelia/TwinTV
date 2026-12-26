@@ -4,8 +4,9 @@ import WebKit
 /// YouTube 官方嵌入式播放器；只加载 youtube.com/embed 页面，不在 App 内提取或解密媒体流。
 struct YouTubePlayerView: View {
     let videoID: String
+    var startTime: Double? = nil
     var isMiniPlayer = false
-    var initialMusicMode = false
+    var isPoppedOut = false
     var onToggleMiniPlayer: (() -> Void)? = nil
     var onPopOutStateChange: ((Bool) -> Void)? = nil
     var onMiniDragChanged: (CGSize) -> Void = { _ in }
@@ -23,7 +24,10 @@ struct YouTubePlayerView: View {
     @State private var fullScreenWindow: YouTubeFullScreenWindow?
     @State private var tab: Tab = .comments
     @State private var toasts = TwinToastState()
-    @State private var showMusicMode = false
+    @Environment(\.openURL) private var openURL
+    @State private var library = YouTubeLibrary.shared
+    @State private var account = YouTubeAccount.shared
+    @State private var countdown = 0
     /// 从结束页返回后，再次展开不再重新倒计时。
     @State private var autoplayHeld = false
     @Environment(\.openCard) private var openCard
@@ -34,12 +38,11 @@ struct YouTubePlayerView: View {
 
     /// 与 B 站播放页一致的侧栏：评论 / 相关推荐 / 频道视频 / 播放清单。
     enum Tab: String, CaseIterable, Hashable {
-        case chat, comments, related, channel, queue
+        case chat, comments, channel, queue
         var title: String {
             switch self {
             case .chat: "聊天"
             case .comments: "评论"
-            case .related: "相关推荐"
             case .channel: "频道视频"
             case .queue: "清单"
             }
@@ -47,48 +50,85 @@ struct YouTubePlayerView: View {
     }
 
     var body: some View {
-        Group {
-            if isMiniPlayer {
-                miniPlayerBody
-            } else {
-                page
-            }
+        ZStack {
+            if isMiniPlayer { miniPlayerBody } else { page }
         }
-            .onAppear {
-                if initialMusicMode { showMusicMode = true }
-            }
-            .onChange(of: isMiniPlayer) { _, mini in
-                if mini {
-                    player.fullScreen = false
-                    if player.state == 0 { autoplayHeld = true }
-                }
-            }
-            .onChange(of: player.state) { _, state in
-                if state == 1 { autoplayHeld = false }
-                if state == 0 { continueInMini() }
-            }
-            .onChange(of: videoID) { _, _ in autoplayHeld = false }
-            .onChange(of: player.fullScreen) { _, on in
-                if on {
-                    guard fullScreenWindow == nil,
-                        let screen = (NSApp.keyWindow ?? NSApp.mainWindow)?.screen ?? NSScreen.main
-                    else { return }
-                    fullScreenWindow = YouTubeFullScreenWindow(content: AnyView(surface(fullScreen: true)), screen: screen)
-                } else {
-                    fullScreenWindow?.close()
-                    fullScreenWindow = nil
-                    (NSApp.mainWindow ?? NSApp.windows.first { $0.isVisible && $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
-                }
-            }
-            .onChange(of: model.info?.title) { _, _ in fullScreenWindow?.update(AnyView(surface(fullScreen: true))) }
-            .onDisappear {
-                model.cancelAll()
-                player.fullScreen = false
+        .task(id: videoID) {
+            loadVideo()
+            if isPoppedOut && isMiniPlayer && !player.borrowed { popOut() }
+        }
+        .onChange(of: isMiniPlayer) { _, mini in
+            player.onPopOut = { popOut() }
+            if mini { player.fullScreen = false }
+            player.checkVisibility()
+            updateChat()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .twinAddBookmark)) { _ in
+            guard PlaybackCenter.shared.isOwner(player), !player.isLive else { return }
+            guard player.ready, player.errorCode == nil else { showToast("播放器尚未就绪"); return }
+            showToast(BookmarkStore.shared.mark(key: "yt:\(videoID)", title: model.info?.title ?? videoID, time: player.time))
+        }
+        .onChange(of: library.revision) { model.syncLocalLists(library) }
+        .onChange(of: account.scope) { _, _ in
+            // Never associate a video that was already playing with a newly signed-in user.
+            player.stop()
+            chat.stop()
+            onClose()
+        }
+        .onChange(of: player.state) { _, state in if state == 1 { autoplayHeld = false } }
+        .task(id: autoplayKey) { await continuePlayback() }
+        .onChange(of: player.fullScreen) { _, on in
+            player.beginTransfer()
+            if on {
+                guard fullScreenWindow == nil,
+                      let screen = (NSApp.keyWindow ?? NSApp.mainWindow)?.screen ?? NSScreen.main else { return }
+                fullScreenWindow = YouTubeFullScreenWindow(content: AnyView(surface), screen: screen)
+            } else {
                 fullScreenWindow?.close()
                 fullScreenWindow = nil
-                player.stop()
-                chat.stop()
+                (NSApp.mainWindow ?? NSApp.windows.first { $0.isVisible && $0.canBecomeMain })?.makeKeyAndOrderFront(nil)
             }
+            player.checkVisibility()
+            updateChat()
+        }
+        .onChange(of: tab) { _, t in
+            if t == .channel, model.channelVideos.isEmpty { model.loadMoreChannel() }
+            updateChat()
+        }
+        .onDisappear {
+            model.cancelAll()
+            if player.borrowed { FloatingMiniWindow.shared.dismiss() }
+            fullScreenWindow?.close()
+            fullScreenWindow = nil
+            player.stop()
+            chat.stop()
+        }
+    }
+
+    private var autoplayKey: String {
+        let queue = PlayQueueStore.shared
+        return "\(videoID)-\(player.state)-\(strategyRaw)-\(queue.nextAfter(kind: .youtube(id: videoID))?.id ?? "")-\(autoplayHeld)"
+    }
+
+    private func continuePlayback() async {
+        countdown = 0
+        guard player.state == 0, !player.isLive, !autoplayHeld else { return }
+        let strategy = PlayStrategy(rawValue: strategyRaw) ?? .recommend
+        if strategy == .loop {
+            player.seek(to: 0)
+            player.play()
+            return
+        }
+        guard strategy.autoAdvances, let next = nextCandidate() else { return }
+        if !isMiniPlayer, !player.fullScreen {
+            for remaining in (1...5).reversed() {
+                countdown = remaining
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            }
+        }
+        guard !Task.isCancelled, player.state == 0, !autoplayHeld else { return }
+        countdown = 0
+        next.action()
     }
 
     private func nextCandidate() -> (item: PlaybackNextItem, action: () -> Void)? {
@@ -101,195 +141,197 @@ struct YouTubePlayerView: View {
                 openCard(queued.cardItem, handoff: .continued)
             })
         }
-        let strategy = PlayStrategy(rawValue: strategyRaw) ?? .recommend
-        if strategy.allowsRecommendFallback, let next = model.info?.related.first(where: { !$0.isLive }) {
-            let item = PlaybackNextItem(
-                id: "yt-\(next.id)", title: next.title, subtitle: "相关推荐 · 下一个",
-                coverURL: URL(string: next.thumbnail), accent: TwinTheme.youtube)
-            return (item, { onOpenVideo(next.id) })
-        }
         return nil
     }
 
-    /// 小窗里播完：有下一项就直接接着播，不把结束页铺进小窗。
-    private func continueInMini() {
-        guard isMiniPlayer, player.state == 0, !player.isLive, model.info?.isLive != true else { return }
-        let strategy = PlayStrategy(rawValue: strategyRaw) ?? .recommend
-        guard strategy.autoAdvances else { return }
-        nextCandidate()?.action()
-    }
-
-    @ViewBuilder
-    private func surface(
-        fullScreen: Bool, onBack: (() -> Void)? = nil, showsChrome: Bool = true, showsEndScreen: Bool = true, holdsAutoplay: Bool = false
-    ) -> some View {
+    @ViewBuilder private var surface: some View {
         if YouTubeEmbedView.isValid(videoID) {
-            let candidate = nextCandidate()
-            YouTubePlayerSurface(
-                controller: player, title: model.info?.title ?? "", chapters: model.info?.chapters ?? [],
-                mostReplayed: model.info?.mostReplayed ?? [], isLive: model.info?.isLive ?? false,
-                nextItem: candidate?.item, onPlayNext: candidate?.action, onClose: onClose,
-                onBack: onBack, inFullScreenWindow: fullScreen, showsChrome: showsChrome,
-                showsEndScreen: showsEndScreen, holdsAutoplay: holdsAutoplay)
+            YouTubeEmbedView(controller: player).frame(minWidth: 200, minHeight: 200)
         } else {
             Text("无效的 YouTube 视频编号").foregroundStyle(.white)
         }
     }
 
-    /// 全屏时播放页里的占位（画面已移到全屏窗口）。
-    @ViewBuilder
-    private var inlineSurface: some View {
+    @ViewBuilder private var inlineSurface: some View {
         if player.fullScreen {
-            ZStack {
-                Color.black
-                VStack(spacing: TwinSpacing.s) {
-                    Image(systemName: "arrow.up.left.and.arrow.down.right").font(.system(size: 24))
-                    Text("全屏播放中").font(.system(size: TwinFont.Size.small, weight: .medium))
-                }
-                .foregroundStyle(TwinTheme.playerTertiaryText)
-            }
-            .onTapGesture { player.fullScreen = false }
-        } else {
-            surface(
-                fullScreen: false, onBack: isMiniPlayer ? nil : onMinimize,
-                showsChrome: !isMiniPlayer, showsEndScreen: !isMiniPlayer, holdsAutoplay: autoplayHeld)
-        }
+            Button("退出全屏") { player.fullScreen = false }.buttonStyle(.bordered)
+        } else { surface }
     }
 
     private var miniPlayerBody: some View {
-        MiniPlayerChrome(
-            accent: TwinTheme.youtube,
-            progress: {
-                if player.isLive || model.info?.isLive == true { return nil }
-                return MiniPlayerMetrics.playbackFraction(current: player.time, duration: player.duration)
-            },
-            onTogglePlay: { player.togglePlay() },
-            onPopOut: {
-                onPopOutStateChange?(true)
-                FloatingMiniWindow.shared.showYouTube(
-                    controller: player,
-                    title: model.info?.title ?? "",
-                    onDockBack: { onPopOutStateChange?(false) },
-                    onClose: onClose)
-            },
-            onExpand: { onToggleMiniPlayer?() },
-            onClose: onClose,
-            onDragChanged: onMiniDragChanged,
-            onDragEnded: onMiniDragEnded
-        ) {
-            inlineSurface
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        VStack(spacing: 0) {
+            HStack(spacing: TwinSpacing.s) {
+                Image(systemName: "line.3.horizontal").foregroundStyle(.secondary)
+                Text(model.info?.title ?? "YouTube").font(TwinFont.label).lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .gesture(DragGesture(minimumDistance: 3, coordinateSpace: .global)
+                        .onChanged { onMiniDragChanged($0.translation) }
+                        .onEnded { onMiniDragEnded($0.translation) })
+                Button { popOut() } label: { Image(systemName: "pip.enter") }.twinIconLabel("弹出独立小窗")
+                Button { onToggleMiniPlayer?() } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
+                    .twinIconLabel("展开播放页")
+                Button(action: onClose) { Image(systemName: "xmark") }.twinIconLabel("关闭播放")
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, TwinSpacing.m)
+            .frame(height: MiniPlayerMetrics.youtubeBar)
+            .background(.regularMaterial)
+            inlineSurface.frame(width: MiniPlayerMetrics.width, height: MiniPlayerMetrics.height)
         }
+        .twinShadow(.card)
+    }
+
+    private func popOut() {
+        guard !player.borrowed else { FloatingMiniWindow.shared.dockBack(); return }
+        player.fullScreen = false
+        player.beginTransfer()
+        if !isMiniPlayer { onMinimize() }
+        onPopOutStateChange?(true)
+        FloatingMiniWindow.shared.showYouTube(
+            controller: player, title: model.info?.title ?? "YouTube",
+            onDockBack: { onPopOutStateChange?(false); player.checkVisibility() }, onClose: onClose)
+    }
+
+    private var toolbar: some View {
+        HStack(spacing: TwinSpacing.s) {
+            TwinBackButton(action: onMinimize)
+            Label("YouTube", systemImage: "play.rectangle.fill").font(TwinFont.sectionTitle)
+                .foregroundStyle(TwinTheme.youtubeText)
+            Spacer()
+            Link("在 YouTube 打开", destination: URL(string: "https://www.youtube.com/watch?v=\(videoID)")!)
+                .font(TwinFont.label)
+            TwinIconButton(systemImage: "pip.enter", help: "收起为小窗", action: onMinimize)
+            TwinIconButton(systemImage: "arrow.up.left.and.arrow.down.right", help: "全屏播放") {
+                player.fullScreen.toggle()
+            }
+            TwinIconButton(systemImage: "xmark", help: "关闭播放", action: onClose)
+        }
+        .padding(.leading, 76)
+        .padding(.horizontal, TwinSpacing.m)
+        .padding(.top, TwinSpacing.s)
     }
 
     private var page: some View {
-        PlayerPageScaffold(onClose: onMinimize, showsBackButton: false) {
-            PlayerCard { inlineSurface }
-            if let info = model.info {
-                details(info)
-            } else if let error = model.infoError {
-                VStack(alignment: .leading, spacing: TwinSpacing.sPlus) {
-                    Text(error).font(TwinFont.body).foregroundStyle(TwinTheme.fontGrey)
-                    Button("重试") { loadVideo() }
-                        .buttonStyle(.twinPress)
-                        .font(.system(size: TwinFont.Size.small, weight: .semibold))
-                        .foregroundStyle(TwinTheme.youtubeText)
-                        .padding(.horizontal, TwinSpacing.m)
-                        .frame(height: 28)
-                        .twinCapsule(.tinted(TwinTheme.youtube))
+        VStack(spacing: 0) {
+            toolbar
+            PlayerPageScaffold(onClose: onMinimize, showsBackButton: false) {
+                Color.black.aspectRatio(16 / 9, contentMode: .fit)
+                    .overlay { inlineSurface }
+                    .onScrollVisibilityChange(threshold: 0.5) { _ in player.checkVisibility() }
+                belowVideo
+                if let message = toasts.current {
+                    Label(message.text, systemImage: message.systemImage ?? "info.circle")
+                        .font(TwinFont.small).foregroundStyle(.secondary).lineLimit(2)
+                        .accessibilityElement(children: .combine)
                 }
-                .playerInfoCard()
-            } else {
-                TwinSkeletonDetail()
-            }
-        } side: {
-            SidePanelTabs(tabs: tabs, selection: $tab, title: \.title)
-            switch tab {
-            case .chat:
-                LiveChatPanel(
-                    messages: chat.messages, accent: TwinTheme.youtube,
-                    emptyText: chat.failed ? "聊天加载失败，稍后重试…" : "正在连接直播聊天…", showsHeader: false)
-            case .comments: commentsList
-            case .related: videoList(model.info?.related ?? [], onAppearLast: nil)
-            case .channel: videoList(model.channelVideos, onAppearLast: { model.loadMoreChannel() }, error: model.channelError)
-            case .queue:
-                let current = model.info.map {
-                    PlayQueueItem(
-                        kind: .youtube(id: videoID), title: $0.title, author: $0.channel,
-                        coverURL: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg")
+                if let info = model.info { details(info) }
+                else if let error = model.infoError {
+                    HStack {
+                        Text(error).font(TwinFont.body).foregroundStyle(.secondary)
+                        Button("重试资料") { loadVideo() }
+                    }.playerInfoCard()
+                } else { TwinSkeletonDetail() }
+            } side: {
+                SidePanelTabs(tabs: tabs, selection: $tab, title: \.title)
+                switch tab {
+                case .chat:
+                    if let error = chat.error {
+                        Text(error).font(TwinFont.small).foregroundStyle(.secondary)
+                        Button("重新连接") { updateChat() }
+                    }
+                    LiveChatPanel(messages: chat.messages, accent: TwinTheme.youtube,
+                                  emptyText: chat.ended ? "直播聊天已结束" : "暂无直播消息", showsHeader: false)
+                case .comments:
+                    if account.dataAvailable {
+                        commentsList
+                    } else {
+                        YouTubeAccessNotice(message: "查看评论需要连接 YouTube Data API。", path: "watch?v=\(videoID)")
+                    }
+                case .channel:
+                    if let info = model.info, info.channelID.isEmpty {
+                        YouTubeAccessNotice(message: "此视频未提供公开频道 ID。", path: "watch?v=\(videoID)", offersSetup: false)
+                    } else {
+                        videoList(model.channelVideos, onAppearLast: { model.loadMoreChannel() }, error: model.channelError)
+                    }
+                case .queue:
+                    let current = PlayQueueItem(kind: .youtube(id: videoID), title: model.info?.title ?? "YouTube · \(videoID)",
+                                                author: model.info?.channel ?? "",
+                                                coverURL: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg")
+                    PlayQueuePanel(currentItem: current) { openCard($0) }
                 }
-                PlayQueuePanel(currentItem: current) { openCard($0) }
             }
         }
-        .twinToast(toasts)
-        .onReceive(NotificationCenter.default.publisher(for: .twinToggleMusicMode)) { _ in
-            showMusicMode.toggle()
-        }
-        .overlay {
-            if showMusicMode {
-                let candidate = nextCandidate()
-                MusicModeView(
-                    title: model.info?.title ?? "",
-                    artist: model.info?.channel ?? "",
-                    coverURL: URL(string: "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg"),
-                    accent: TwinTheme.youtube,
-                    platformLabel: "YouTube",
-                    isPlaying: player.isPlaying,
-                    currentTime: player.time,
-                    duration: player.duration,
-                    volume: player.volume / 100.0,
-                    isMuted: player.muted,
-                    subtitleTracks: [],
-                    externalBilingualDoc: player.bilingualDocument,
-                    audioOnly: nil,
-                    onTogglePlay: { player.togglePlay() },
-                    onSeek: { player.seek(to: $0) },
-                    onPrev: nil,
-                    onNext: candidate?.action,
-                    onSetVolume: { player.setVolume($0 * 100.0) },
-                    onToggleMute: { player.setMuted(!player.muted) },
-                    onToggleAudioOnly: nil,
-                    onClose: { showMusicMode = false }
-                )
-                .transition(.opacity)
+        .background(TwinTheme.background)
+    }
+
+    @ViewBuilder private var belowVideo: some View {
+        if let error = player.errorCode {
+            HStack(spacing: TwinSpacing.s) {
+                Text(Self.errorText(error)).font(TwinFont.small).foregroundStyle(.secondary)
+                Spacer()
+                Button("重试播放") { player.reload() }
+                Link("在 YouTube 打开", destination: URL(string: "https://www.youtube.com/watch?v=\(videoID)")!)
+            }
+        } else if player.blocked {
+            Text("请点击播放器中的播放按钮开始观看。").font(TwinFont.small).foregroundStyle(.secondary)
+        } else if countdown > 0, let next = nextCandidate() {
+            HStack {
+                Text("\(countdown) 秒后播放「\(next.item.title)」").font(TwinFont.label).lineLimit(1)
+                Spacer()
+                Button("取消") { autoplayHeld = true }
+                Button("立即播放", action: next.action)
             }
         }
-        .animation(TwinMotion.quick, value: showMusicMode)
-        .task(id: videoID) { loadVideo() }
-        .onChange(of: tab) { _, t in if t == .channel, model.channelVideos.isEmpty { model.loadMoreChannel() } }
+    }
+
+    static func errorText(_ code: Int) -> String {
+        switch code {
+        case 2: "视频编号无效。"
+        case 100: "视频已删除，或仅允许特定账号观看。"
+        case 101, 150: "发布者未允许嵌入播放。"
+        case 153: "YouTube 无法确认嵌入来源，请检查网络或隐私设置。"
+        default: "播放器加载失败，请检查网络后重试。"
+        }
     }
 
     private func loadVideo() {
-        player.onOpenVideo = onOpenVideo
+        player.openExternalLink = { [openURL] url in openURL(url) }
+        player.onPopOut = { popOut() }
         player.onNotice = { showToast($0) }
+        player.onNext = { nextCandidate()?.action() }
         chat.stop()
-        if YouTubeEmbedView.isValid(videoID) {
-            player.nowPlayingTitle = ""
-            player.nowPlayingArtist = ""
-            player.load(videoID)
-        }
+        player.load(videoID, start: startTime)
+        let scope = account.scope
         model.load(videoID: videoID) { fetched in
+            guard scope == account.scope else { return }
             player.nowPlayingTitle = fetched.title
             player.nowPlayingArtist = fetched.channel
+            player.isLive = fetched.isLive
             player.syncNowPlaying()
-            NowPlaying.onNext = { nextCandidate()?.action() }
+            library.remember(id: videoID, title: fetched.title, channel: fetched.channel, channelID: fetched.channelID)
             if !fetched.channel.isEmpty {
                 InterestStore.shared.record(
-                    WatchEvent(platform: .youtube, id: videoID, author: fetched.channel, authorID: fetched.channelID))
+                    WatchEvent(platform: .youtube, id: videoID, author: fetched.channel, authorID: fetched.channelID), scope: scope)
             }
-            if let token = fetched.liveChatToken {
-                tab = .chat
-                chat.onMessage = { [player] in player.danmaku.push($0) }
-                chat.start(token)
-            } else if tab == .chat {
-                tab = .comments
-            }
+            if fetched.liveChatToken != nil { tab = .chat }
+            else if tab == .chat { tab = .comments }
+            else if tab == .comments, !account.dataAvailable, !fetched.channelID.isEmpty { tab = .channel }
+            if tab == .channel, model.channelVideos.isEmpty { model.loadMoreChannel() }
+            updateChat()
         }
     }
 
-    /// 直播（有聊天）时第一个分页是聊天，否则是评论。
+    private func updateChat() {
+        guard !isMiniPlayer, !player.fullScreen, tab == .chat, let chatToken = model.info?.liveChatToken else {
+            chat.stop()
+            return
+        }
+        chat.start(chatToken)
+    }
+
     private var tabs: [Tab] {
-        model.info?.liveChatToken != nil ? [.chat, .related, .channel, .queue] : [.comments, .related, .channel, .queue]
+        model.info?.liveChatToken != nil ? [.chat, .channel, .queue] : [.comments, .channel, .queue]
     }
 
     // MARK: 左栏
@@ -319,17 +361,19 @@ struct YouTubePlayerView: View {
             if !info.description.isEmpty {
                 RichDescription(text: info.description, accent: TwinTheme.youtube, onSeek: { player.seek(to: $0); player.play() })
             } else {
-                Text("没有写简介").font(TwinFont.body).foregroundStyle(.tertiary)
+                Text(account.dataAvailable ? "没有写简介" : "完整简介可在 YouTube 查看。").font(TwinFont.body).foregroundStyle(.tertiary)
             }
             if !info.chapters.isEmpty { chapterList(info.chapters) }
-            VideoBookmarksSection(
-                videoKey: "yt:\(videoID)",
-                videoTitle: info.title,
-                accent: TwinTheme.youtube,
-                currentTime: { player.time },
-                onSeek: { player.seek(to: $0); player.play() },
-                onNotice: { showToast($0) }
-            )
+            if !info.isLive {
+                VideoBookmarksSection(
+                    videoKey: "yt:\(videoID)",
+                    videoTitle: info.title,
+                    accent: TwinTheme.youtube,
+                    currentTime: { player.time },
+                    onSeek: { player.seek(to: $0); player.play() },
+                    onNotice: { showToast($0) }
+                )
+            }
         }
         .playerInfoCard()
         statTiles(info)
@@ -364,7 +408,7 @@ struct YouTubePlayerView: View {
             avatar: URL(string: info.channelAvatar), name: info.channel, subtitle: info.subscribers,
             accent: TwinTheme.youtube,
             following: info.channelID.isEmpty ? nil : model.isSubscribed,
-            followLabel: "+ 订阅", followingLabel: "已订阅",
+            followLabel: "本机关注", followingLabel: "已关注",
             onOpen: info.channelID.isEmpty ? nil : {
                 openYouTubeChannel(
                     YouTubeChannelRoute(
@@ -374,42 +418,28 @@ struct YouTubePlayerView: View {
             onToggleFollow: info.channelID.isEmpty ? nil : { toggleSubscribe() })
     }
 
-    /// 点赞（应用内直调接口）、评论、分享（复制链接）、加入播放清单；全部在应用内完成，不跳转浏览器。
     private func actions(_ info: YouTubeWatchInfo) -> some View {
         let inQueue = PlayQueueStore.shared.contains(id: PlayQueueItem.canonicalID(for: .youtube(id: videoID)))
-        return HStack(spacing: TwinSpacing.mPlus) {
-            PlayerActionButton(
-                icon: "lucide-thumbs-up", fallback: "hand.thumbsup",
-                label: info.likes.isEmpty ? (model.isLiked ? "已赞" : "点赞") : info.likes,
-                active: model.isLiked, accent: TwinTheme.youtube
-            ) { toggleLike() }
-            .help(model.isLiked ? "取消点赞" : "点赞")
-            PlayerActionButton(icon: "lucide-message-circle", fallback: "bubble.left", label: model.commentCount.isEmpty ? "评论" : model.commentCount,
-                               accent: TwinTheme.youtube) { tab = .comments }
+        let later = library.contains(videoID, in: .later)
+        return HStack(spacing: TwinSpacing.m) {
+            PlayerActionButton(icon: "lucide-star", fallback: "star", label: model.isLiked ? "已收藏" : "收藏",
+                               active: model.isLiked, accent: TwinTheme.youtube) { toggleLike() }
+                .help("本机收藏")
+            PlayerActionButton(icon: "lucide-clock", fallback: "clock", label: later ? "已加入" : "稍后看",
+                               active: later, accent: TwinTheme.youtube) {
+                library.set(videoID, in: .later, enabled: !later)
+                showToast(later ? "已移出本机稍后观看" : "已加入本机稍后观看")
+            }
+            .help("本机稍后观看")
             PlayerActionButton(icon: "lucide-share-2", fallback: "square.and.arrow.up", label: "分享", accent: TwinTheme.youtube) {
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString("https://youtu.be/\(videoID)", forType: .string)
                 showToast("已复制视频链接")
             }
             .help("复制视频链接")
-            PlayerActionButton(
-                icon: "lucide-music", fallback: "music.note", label: "听歌",
-                active: showMusicMode, accent: TwinTheme.youtube
-            ) { showMusicMode = true }
-            .help("音乐模式与同步双语歌词（⌘⇧M）")
-            if let onToggleMiniPlayer {
-                PlayerActionButton(
-                    icon: "lucide-picture-in-picture-2", fallback: "pip.enter", label: "小窗",
-                    accent: TwinTheme.youtube
-                ) { onToggleMiniPlayer() }
-                .help("收起为应用内小窗，继续浏览找视频（⌘⇧I）")
-            }
-            PlayerActionButton(
-                icon: "lucide-list-plus", fallback: "text.badge.plus",
-                label: inQueue ? "已在清单" : "加入清单",
-                active: inQueue, accent: TwinTheme.youtube
-            ) { toggleQueue(info) }
-            .help(inQueue ? "从播放清单移除" : "加入播放清单")
+            PlayerActionButton(icon: "lucide-list-plus", fallback: "text.badge.plus", label: inQueue ? "已在清单" : "加入清单",
+                               active: inQueue, accent: TwinTheme.youtube) { toggleQueue(info) }
+                .help(inQueue ? "从播放清单移除" : "加入播放清单")
         }
     }
 
@@ -577,61 +607,50 @@ private struct YouTubeRelatedCard: View {
     }
 }
 
-/// YouTube 直播聊天：按接口建议的间隔拉取；一批消息在这段间隔里逐条放出，避免每隔几秒一下子涌入一堆。
-@MainActor
-@Observable
+/// Poll only while the chat pane is visible. Do not shorten YouTube's minimum interval.
+@MainActor @Observable
 final class YouTubeLiveChatModel {
+    typealias Loader = @Sendable (String) async throws -> YouTubeLiveChatBatch
     private(set) var messages: [LiveDanmakuMessage] = []
-    private(set) var failed = false
+    private(set) var ended = false
+    private(set) var error: String?
     @ObservationIgnored private var task: Task<Void, Never>?
-    /// 新到的一条消息（不含刚连上时补的历史消息）。播放页用它把聊天推成画面上的弹幕。
-    @ObservationIgnored var onMessage: ((LiveDanmakuMessage) -> Void)?
+    @ObservationIgnored private var active: String?
+    private let load: Loader
+
+    init(load: @escaping Loader = { try await YouTubeAPI.liveChat(continuation: $0) }) { self.load = load }
+    static func interval(_ ms: Int) -> Double { max(2, Double(ms) / 1000) }
 
     func start(_ token: String) {
+        if active == token, task != nil, error == nil { return }
         stop()
-        task = Task { [weak self] in await self?.run(token) }
+        active = token
+        let loader = load
+        task = Task { [weak self] in
+            var cursor: String? = token
+            while let current = cursor, !Task.isCancelled {
+                do {
+                    let batch = try await loader(current)
+                    guard !Task.isCancelled, let self else { return }
+                    messages.append(contentsOf: batch.messages.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+                    if messages.count > 300 { messages.removeFirst(messages.count - 300) }
+                    cursor = batch.next
+                    guard cursor != nil else { ended = true; return }
+                    try await Task.sleep(for: .seconds(Self.interval(batch.timeoutMs)))
+                } catch {
+                    guard !Task.isCancelled, !error.isCancellation else { return }
+                    self?.error = (error as? BiliError)?.message ?? "直播聊天连接已中断。"
+                    return
+                }
+            }
+        }
     }
-
     func stop() {
         task?.cancel()
         task = nil
         messages = []
-        failed = false
-    }
-
-    private func run(_ first: String) async {
-        var token: String? = first
-        var initial = true
-        while let current = token, !Task.isCancelled {
-            guard let batch = try? await YouTubeAPI.liveChat(continuation: current) else {
-                failed = true
-                try? await Task.sleep(for: .seconds(5))
-                continue
-            }
-            failed = false
-            token = batch.next
-            let wait = Double(min(max(batch.timeoutMs, 1000), 10000)) / 1000
-            if initial || batch.messages.isEmpty {
-                initial = false
-                // 刚连上时的这一批是历史消息：只进聊天列表，不当弹幕飘（否则一打开就涌出几十条）。
-                append(batch.messages.suffix(60))
-                try? await Task.sleep(for: .seconds(wait))
-                continue
-            }
-            let step = wait / Double(batch.messages.count)
-            for m in batch.messages {
-                guard !Task.isCancelled else { return }
-                append([m])
-                // 屏蔽词对聊天弹幕同样生效（和哔哩哔哩直播一致）。
-                if !DanmakuFilter.cachedRules().blocks(m.text) { onMessage?(m) }
-                try? await Task.sleep(for: .seconds(step))
-            }
-        }
-    }
-
-    private func append(_ new: some Collection<LiveDanmakuMessage>) {
-        guard !new.isEmpty else { return }
-        messages.append(contentsOf: new)
-        if messages.count > 200 { messages.removeFirst(messages.count - 200) }
+        active = nil
+        error = nil
+        ended = false
     }
 }

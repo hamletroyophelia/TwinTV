@@ -60,8 +60,7 @@ enum FeedFilter {
         private static let cache = Mutex<(key: Key, rules: Rules)?>(nil)
 
         /// 当前设置里的过滤规则。按设置原文缓存：设置没变时不重复拆分文本、编译正则。
-        static func current() -> Rules {
-            let d = UserDefaults.standard
+        static func current(defaults d: UserDefaults = .standard) -> Rules {
             let key = Key(
                 minDuration: d.integer(forKey: minDurationKey),
                 hideDrama: d.bool(forKey: hideDramaKey),

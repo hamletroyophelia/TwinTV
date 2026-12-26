@@ -1,87 +1,6 @@
-import Observation
 import SwiftUI
 
-/// YouTube 社区帖子评论区的分页状态管理。
-@MainActor
-@Observable
-final class YouTubePostCommentsModel {
-    let postID: String
-    let browseID: String?
-    let params: String?
-
-    private(set) var comments: [YouTubeComment] = []
-    private(set) var countText = ""
-    private(set) var loading = false
-    private(set) var isEnd = false
-    private(set) var error: String?
-
-    private var nextContinuation: String?
-    private var nextUseBrowse = false
-    private var activeTask: Task<Void, Never>?
-
-    init(postID: String, browseID: String?, params: String?) {
-        self.postID = postID
-        self.browseID = browseID
-        self.params = params
-    }
-
-    func reload() {
-        activeTask?.cancel()
-        comments = []
-        countText = ""
-        nextContinuation = nil
-        nextUseBrowse = false
-        isEnd = false
-        error = nil
-        loadMore()
-    }
-
-    func cancel() {
-        activeTask?.cancel()
-        activeTask = nil
-        loading = false
-    }
-
-    func loadMore() {
-        guard !loading, !isEnd else { return }
-        loading = true
-        error = nil
-        let isFirst = comments.isEmpty && nextContinuation == nil
-        let token = nextContinuation
-        let useBrowse = nextUseBrowse
-        let postID = self.postID
-        let browseID = self.browseID
-        let params = self.params
-
-        activeTask?.cancel()
-        activeTask = Task { [weak self] in
-            defer { self?.loading = false }
-            do {
-                let page: YouTubeAPI.PostCommentsPage
-                if isFirst {
-                    page = try await YouTubeAPI.postCommentsInitial(postID: postID, browseID: browseID, params: params)
-                } else if let token {
-                    page = try await YouTubeAPI.postCommentsPage(continuation: token, useBrowse: useBrowse)
-                } else {
-                    self?.isEnd = true
-                    return
-                }
-                guard let self, !Task.isCancelled else { return }
-                let existing = Set(self.comments.map(\.id))
-                self.comments.append(contentsOf: page.comments.filter { !existing.contains($0.id) })
-                if !page.countText.isEmpty { self.countText = page.countText }
-                self.nextContinuation = page.nextContinuation
-                self.nextUseBrowse = page.nextUseBrowse
-                self.isEnd = page.nextContinuation == nil || page.comments.isEmpty
-            } catch {
-                guard let self, !error.isCancellation else { return }
-                self.error = error.twinUserMessage
-            }
-        }
-    }
-}
-
-/// 图文帖子详情与评论页：左侧展示完整图文/引用/投票/附带视频，右侧展示原生评论区（B 站支持排序、楼中楼、点赞与发评论；YouTube 支持分页浏览）。
+/// 图文帖子详情与评论区。
 struct CommunityPostDetailView: View {
     let post: CommunityPost
     let onSelectVideo: (VideoCardItem) -> Void
@@ -92,7 +11,6 @@ struct CommunityPostDetailView: View {
     @Environment(\.openYouTubeChannel) private var openYouTubeChannel
 
     @State private var biliComments: CommentsModel?
-    @State private var ytComments: YouTubePostCommentsModel?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -117,20 +35,16 @@ struct CommunityPostDetailView: View {
         .task(id: post.id) { setupComments() }
         .onDisappear {
             biliComments?.cancelAll()
-            ytComments?.cancel()
         }
     }
 
     private func setupComments() {
         biliComments?.cancelAll()
-        ytComments?.cancel()
         biliComments = nil
-        ytComments = nil
         switch post.commentTarget {
         case .bilibili(let oid, let type):
             biliComments = CommentsModel(oid: oid, type: type)
-        case .youtube(let postID, let browseID, let params):
-            ytComments = YouTubePostCommentsModel(postID: postID, browseID: browseID, params: params)
+        case .youtube: break
         case nil:
             break
         }
@@ -319,9 +233,6 @@ struct CommunityPostDetailView: View {
         if let biliComments {
             CommentsView(model: biliComments)
                 .id(ObjectIdentifier(biliComments))
-        } else if let ytComments {
-            YouTubePostCommentsView(model: ytComments)
-                .id(ObjectIdentifier(ytComments))
         } else {
             TwinEmptyState(systemImage: "bubble.left.and.bubble.right", message: "该帖子暂不支持加载评论")
         }
@@ -338,110 +249,5 @@ struct CommunityPostDetailView: View {
                 name: post.authorName,
                 avatar: post.authorAvatar?.absoluteString ?? ""))
         }
-    }
-}
-
-/// YouTube 社区帖子评论列表视图。
-private struct YouTubePostCommentsView: View {
-    let model: YouTubePostCommentsModel
-
-    var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                header
-                ForEach(model.comments) { comment in
-                    commentRow(comment)
-                        .onAppear {
-                            if comment.id == model.comments.last?.id { model.loadMore() }
-                        }
-                    Divider().padding(.leading, 56)
-                }
-                footer
-            }
-        }
-        .onAppear {
-            if model.comments.isEmpty, !model.loading, !model.isEnd { model.reload() }
-        }
-    }
-
-    private var header: some View {
-        HStack {
-            Text(model.countText.isEmpty ? "评论" : "评论 \(model.countText)")
-                .font(TwinFont.subTab)
-            Spacer()
-            Button { model.reload() } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(TwinFont.meta)
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.twinPress)
-            .disabled(model.loading)
-        }
-        .padding(.horizontal, TwinSpacing.m)
-        .padding(.vertical, TwinSpacing.s)
-    }
-
-    private func commentRow(_ c: YouTubeComment) -> some View {
-        HStack(alignment: .top, spacing: TwinSpacing.sPlus) {
-            RemoteImage(url: URL(string: c.avatar), width: 64)
-                .background(TwinTheme.placeholder)
-                .frame(width: 32, height: 32)
-                .clipShape(Circle())
-            VStack(alignment: .leading, spacing: TwinSpacing.xs) {
-                HStack(spacing: TwinSpacing.s) {
-                    Text(c.author.isEmpty ? "YouTube 用户" : c.author)
-                        .font(.system(size: TwinFont.Size.small, weight: .semibold))
-                        .lineLimit(1)
-                    if !c.published.isEmpty {
-                        Text(c.published)
-                            .font(TwinFont.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                Text(c.text)
-                    .font(TwinFont.body)
-                    .lineSpacing(3)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                if !c.likes.isEmpty || !c.replies.isEmpty {
-                    HStack(spacing: TwinSpacing.m) {
-                        if !c.likes.isEmpty {
-                            Label(c.likes, systemImage: "hand.thumbsup")
-                        }
-                        if !c.replies.isEmpty {
-                            Label(c.replies, systemImage: "bubble.right")
-                        }
-                    }
-                    .font(TwinFont.caption)
-                    .foregroundStyle(.secondary)
-                }
-            }
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, TwinSpacing.m)
-        .padding(.vertical, TwinSpacing.sPlus)
-    }
-
-    @ViewBuilder
-    private var footer: some View {
-        Group {
-            if let error = model.error {
-                VStack(spacing: TwinSpacing.xs) {
-                    Text(error).foregroundStyle(TwinTheme.fontGrey)
-                    Button(tr("wiliwili/home/common/refresh")) { model.loadMore() }
-                }
-            } else if model.loading, model.comments.isEmpty {
-                TwinSkeletonList(rows: 5)
-            } else if model.loading {
-                ProgressView().controlSize(.small)
-            } else if model.isEnd && !model.comments.isEmpty {
-                Text("没有更多评论了").foregroundStyle(TwinTheme.fontGrey)
-            } else if model.isEnd {
-                Text("暂无评论").foregroundStyle(TwinTheme.fontGrey)
-            }
-        }
-        .font(TwinFont.small)
-        .frame(maxWidth: .infinity)
-        .padding(TwinSpacing.l)
     }
 }

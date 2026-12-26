@@ -67,6 +67,7 @@ extension View {
 // MARK: - Specular Liquid Glass Modifier
 
 private struct TwinSpecularGlassModifier<S: InsettableShape>: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let shape: S
     let accent: Color?
     let hovered: Bool
@@ -105,7 +106,13 @@ private struct TwinSpecularGlassModifier<S: InsettableShape>: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        if hdr.active {
+        if reduceTransparency {
+            // Keep the control glyphs legible when macOS replaces clear glass with a solid fill.
+            let surface = content
+                .background(TwinTheme.grey1, in: shape)
+                .overlay(shape.strokeBorder(TwinTheme.hairline, lineWidth: 1).allowsHitTesting(false))
+            if onMedia { surface.environment(\.colorScheme, .dark) } else { surface }
+        } else if hdr.active {
             // HDR 安全路径：禁止背景采样模糊，仅用半透遮罩与镜面高光描边维持质感。
             let hdrSurface = content
                 .background {

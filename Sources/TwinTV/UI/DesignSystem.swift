@@ -143,16 +143,25 @@ enum TwinSpacing {
     static let xl: CGFloat = 24
 }
 
-extension View {
-    /// 玻璃效果：macOS 26 起用系统 Liquid Glass，之前的系统退回到毛玻璃材质，外观接近。
+private struct TwinGlassSurface<S: Shape>: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let shape: S
+    let interactive: Bool
+    let tint: Color?
+
     @ViewBuilder
-    func twinGlass(in shape: some Shape, interactive: Bool = false, tint: Color? = nil) -> some View {
-        if #available(macOS 26, *) {
+    func body(content: Content) -> some View {
+        if reduceTransparency {
+            content
+                .background(tint ?? .clear, in: shape)
+                .background(TwinTheme.grey1, in: shape)
+                .overlay(shape.stroke(TwinTheme.hairline, lineWidth: 1).allowsHitTesting(false))
+        } else if #available(macOS 26, *) {
             let glass: Glass = interactive ? .regular.interactive() : .regular
-            self.glassEffect(tint.map { glass.tint($0) } ?? glass, in: shape)
+            content.glassEffect(tint.map { glass.tint($0) } ?? glass, in: shape)
         } else {
             // 旧系统没有 Liquid Glass：毛玻璃 + 顶部高光描边 + 很淡的投影，尽量接近“浮在内容上”的层次。
-            self.background(.regularMaterial, in: shape)
+            content.background(.regularMaterial, in: shape)
                 .background(tint.map { AnyShapeStyle($0) } ?? AnyShapeStyle(Color.clear), in: shape)
                 .overlay(shape.fill(TwinFinish.sheen(0.16, reach: 0.42)).allowsHitTesting(false))
                 .overlay(
@@ -163,6 +172,13 @@ extension View {
                 )
                 .twinShadow(.raised)
         }
+    }
+}
+
+extension View {
+    /// 玻璃效果随系统的“降低透明度”设置切换到不透明表面。
+    func twinGlass(in shape: some Shape, interactive: Bool = false, tint: Color? = nil) -> some View {
+        modifier(TwinGlassSurface(shape: shape, interactive: interactive, tint: tint))
     }
 
     /// 把相邻的玻璃元素放进同一个容器（macOS 26 起）：它们共用一次背景采样（更省），
@@ -768,7 +784,9 @@ struct TwinSkeletonGrid: View {
         .padding(.horizontal, TwinSpacing.page)
         .padding(.top, TwinSpacing.s)
         .twinShimmer()
-        .frame(maxHeight: .infinity, alignment: .top)
+        .frame(minHeight: 0, maxHeight: .infinity, alignment: .top)
+        .clipped()
+        .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
 }

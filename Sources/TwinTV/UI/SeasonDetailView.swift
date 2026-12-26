@@ -4,10 +4,12 @@ import SwiftUI
 @MainActor
 @Observable
 final class SeasonDetailModel {
-    let seasonID: UInt64
+    private(set) var seasonID: UInt64
     /// 指定首次选中的集（例如从下载列表点某一集进入）；为空或找不到时选第一集。
     let initialEpID: UInt64?
-    let player = PlayerModel()
+    let startTime: Double?
+    let downloadCID: UInt64?
+    let player: PlayerModel
     private(set) var season: Season?
     private(set) var current: SeasonEpisode?
     private(set) var comments: CommentsModel?
@@ -15,9 +17,13 @@ final class SeasonDetailModel {
     private(set) var ended = false
     var openCard: ((VideoCardItem) -> Void)?
 
-    init(seasonID: UInt64, initialEpID: UInt64? = nil) {
+    init(seasonID: UInt64, initialEpID: UInt64? = nil, startTime: Double? = nil, downloadCID: UInt64? = nil,
+         downloads: DownloadManager? = nil) {
+        player = PlayerModel(downloads: downloads)
+        self.downloadCID = downloadCID
         self.seasonID = seasonID
         self.initialEpID = initialEpID
+        self.startTime = startTime
         player.onEnded = { [weak self] in self?.handleEnded() }
     }
 
@@ -61,6 +67,7 @@ final class SeasonDetailModel {
     }
 
     private var closed = false
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
 
     nonisolated static func initialEpisode(in season: Season, epID: UInt64?) -> SeasonEpisode? {
         if let epID {
@@ -73,36 +80,71 @@ final class SeasonDetailModel {
     }
 
     func load() {
-        Task {
+        loadTask?.cancel()
+        closed = false
+        error = nil
+        if let downloadCID {
+            let series = player.downloads.localSeries(cid: downloadCID)
+            guard let file = series.first(where: { $0.cid == downloadCID && $0.seasonID == seasonID && $0.isEpisode }) else {
+                error = "下载文件已移动或损坏，请返回下载页重新下载。"
+                return
+            }
+            let local = Season(local: file, series: series)
+            season = local
+            if let ep = local.episodes.first(where: { $0.cid == downloadCID }) { select(ep, startTime: startTime) }
+            return
+        }
+        loadTask = Task {
             do {
-                let s = try await BiliAPI.getSeason(seasonID: seasonID)
-                guard !closed else { return }
+                let byEpisode = seasonID == 0
+                let s = try await BiliAPI.getSeason(seasonID: seasonID, epID: byEpisode ? initialEpID ?? 0 : 0)
+                guard !closed, !Task.isCancelled else { return }
+                guard let first = Self.initialEpisode(in: s, epID: initialEpID) else {
+                    self.error = "目前没有可播放的剧集。"
+                    return
+                }
+                if byEpisode {
+                    guard first.id == initialEpID, s.seasonID > 0 else {
+                        error = "找不到这个分集，请检查链接或从番剧页重新选集。"
+                        return
+                    }
+                    seasonID = s.seasonID
+                }
                 season = s
-                if let first = Self.initialEpisode(in: s, epID: initialEpID) { select(first) }
+                select(first, startTime: startTime)
             } catch {
-                self.error = (error as? BiliError)?.message ?? error.localizedDescription
+                guard !closed, !error.isCancellation, !Task.isCancelled else { return }
+                self.error = error.twinUserMessage
             }
         }
     }
 
-    func select(_ ep: SeasonEpisode) {
+    func select(_ ep: SeasonEpisode, startTime: Double? = nil) {
         guard !closed, ep != current else { return }
         ended = false
+        player.stop()
         current = ep
-        comments = CommentsModel(oid: ep.aid)
+        comments?.cancelAll()
+        comments = downloadCID == nil ? CommentsModel(oid: ep.aid) : nil
         player.nowPlayingTitle = [season?.title, ep.displayTitle].compactMap { $0 }.joined(separator: " · ")
         player.nowPlayingArtist = "番剧"
-        NowPlaying.onNext = { [weak self] in self?.nextCandidate()?.action() }
+        player.onNext = { [weak self] in self?.nextCandidate()?.action() }
+        if downloadCID != nil {
+            player.load(.episode(epID: ep.id, cid: ep.cid, bvid: ep.bvid), startTime: startTime, localOnly: true)
+            return
+        }
         let sid = seasonID
         player.progressReporter = { progress, duration in
             try? await BiliAPI.reportProgress(
                 aid: ep.aid, cid: ep.cid, progress: progress, duration: duration, type: 4, sid: sid, epid: ep.id)
         }
-        player.load(.episode(epID: ep.id, cid: ep.cid, bvid: ep.bvid))
+        player.load(.episode(epID: ep.id, cid: ep.cid, bvid: ep.bvid), startTime: startTime)
     }
 
     func close() {
         closed = true
+        loadTask?.cancel()
+        current = nil
         comments?.cancelAll()
         player.stop()
     }
@@ -130,8 +172,8 @@ struct SeasonDetailView: View {
         }
     }
 
-    init(seasonID: UInt64, initialEpID: UInt64? = nil, onClose: @escaping () -> Void) {
-        _model = State(initialValue: SeasonDetailModel(seasonID: seasonID, initialEpID: initialEpID))
+    init(seasonID: UInt64, initialEpID: UInt64? = nil, startTime: Double? = nil, downloadCID: UInt64? = nil, onClose: @escaping () -> Void) {
+        _model = State(initialValue: SeasonDetailModel(seasonID: seasonID, initialEpID: initialEpID, startTime: startTime, downloadCID: downloadCID))
         self.onClose = onClose
     }
 
@@ -155,7 +197,7 @@ struct SeasonDetailView: View {
                     VStack(spacing: TwinSpacing.s) {
                         Text(message).foregroundStyle(.white)
                         if let ep = model.current {
-                            Button("重试") { model.player.load(.episode(epID: ep.id, cid: ep.cid, bvid: ep.bvid)) }
+                            Button("重试") { model.player.load(.episode(epID: ep.id, cid: ep.cid, bvid: ep.bvid), localOnly: model.downloadCID != nil) }
                         }
                     }
                 default: EmptyView()
@@ -170,12 +212,20 @@ struct SeasonDetailView: View {
                         onPlayNext: { candidate?.action() })
                 }
             }
-            DanmakuComposer(danmakuOn: $danmakuOn, sending: model.player.sendingDanmaku) {
-                await model.player.sendDanmaku($0)
+            if model.downloadCID == nil {
+                DanmakuComposer(danmakuOn: $danmakuOn, sending: model.player.sendingDanmaku) {
+                    await model.player.sendDanmaku($0)
+                }
             }
             info
+            if let ep = model.current {
+                VideoBookmarksSection(videoKey: "ep:\(ep.id)", videoTitle: ep.displayTitle,
+                                      currentTime: { model.player.currentTime },
+                                      onSeek: { model.player.seek(to: $0) },
+                                      onNotice: { toasts.show($0) }).playerInfoCard()
+            }
         } side: {
-            SidePanelTabs(tabs: Tab.allCases, selection: $tab, title: \.title)
+            SidePanelTabs(tabs: model.downloadCID == nil ? Tab.allCases : [.episodes, .queue], selection: $tab, title: \.title)
             switch tab {
             case .episodes: episodeList
             case .comment:
@@ -198,13 +248,22 @@ struct SeasonDetailView: View {
             model.openCard = { openCard($0, handoff: .continued) }
             model.load()
         }
+        .onChange(of: model.player.switchError) { _, message in
+            if let message { toasts.show(message, kind: .error) }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .twinAddBookmark)) { _ in
+            guard let ep = model.current, PlaybackCenter.shared.isOwner(model.player) else { return }
+            toasts.show(BookmarkStore.shared.mark(key: "ep:\(ep.id)", title: ep.displayTitle, time: model.player.currentTime))
+        }
         .onDisappear { model.close() }
         .twinToast(toasts)
     }
 
     @ViewBuilder
     private var info: some View {
-        if let s = model.season {
+        if model.downloadCID != nil, let current = model.current {
+            LocalFileInfo(cid: current.cid)
+        } else if let s = model.season {
             HStack(alignment: .firstTextBaseline) {
                 Text(s.title).font(TwinFont.videoTitle)
                 if s.score > 0 {
@@ -234,7 +293,7 @@ struct SeasonDetailView: View {
             }
             Text(s.evaluate).font(TwinFont.body).foregroundStyle(.secondary).textSelection(.enabled)
         } else if let error = model.error {
-            Text(error).foregroundStyle(TwinTheme.fontGrey)
+            TwinEmptyState(systemImage: "exclamationmark.triangle", message: error, actionTitle: "重试") { model.load() }
         }
     }
 
@@ -278,7 +337,8 @@ struct SeasonDetailView: View {
         for ep in episodes {
             downloads.enqueueEpisode(
                 seasonID: model.seasonID, epID: ep.id, cid: ep.cid, bvid: ep.bvid, seasonTitle: season.title,
-                episodeTitle: ep.displayTitle, cover: ep.cover.isEmpty ? season.cover : ep.cover)
+                episodeTitle: ep.displayTitle, cover: ep.cover.isEmpty ? season.cover : ep.cover,
+                sequence: season.episodes.firstIndex(of: ep).map { $0 + 1 })
         }
         show(episodes.count > 1 ? "已加入下载：\(episodes.count) 集" : "已加入下载")
     }

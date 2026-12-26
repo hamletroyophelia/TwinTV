@@ -7,10 +7,9 @@ struct YouTubeSectionView: View {
         case home, subscriptions, library
     }
 
-    /// 首页的分类。“为你推荐”是个人首页（或推荐调节的混排）；“直播”是直播搜索；
-    /// 其余每个分类有几组搜索词，按内容语言取词、几组结果穿插成一个流（比单个英文词的搜索结果丰富得多）。
+    /// 内置分类按内容语言选择关键词，首页默认展示公开频道与本机关注。
     enum Topic: String, CaseIterable, Hashable {
-        case forYou = "为你推荐", live = "直播", music = "音乐", gaming = "游戏", tech = "科技", knowledge = "知识",
+        case forYou = "频道精选", live = "直播", music = "音乐", gaming = "游戏", tech = "科技", knowledge = "知识",
             anime = "动画", news = "新闻", sports = "体育", movies = "影视", food = "美食", travel = "旅行"
         var title: String { rawValue }
         var icon: String {
@@ -66,22 +65,30 @@ struct YouTubeSectionView: View {
         return preferred.hasPrefix("zh") ? "zh" : preferred.hasPrefix("ja") ? "ja" : "en"
     }
 
-    /// 媒体库的分栏：历史、稍后观看（WL）、喜欢的视频（LL）。
     enum Library: String, CaseIterable, Hashable {
-        case history = "历史记录", later = "稍后观看", liked = "喜欢的视频"
+        case history = "观看记录", later = "稍后观看", saved = "本机收藏", liked = "我的点赞"
         var title: String { rawValue }
         var browseID: String {
             switch self {
-            case .history: "FEhistory"
-            case .later: "VLWL"
-            case .liked: "VLLL"
+            case .history: YouTubeLibrary.ListKind.watched.rawValue
+            case .later: YouTubeLibrary.ListKind.later.rawValue
+            case .saved: YouTubeLibrary.ListKind.star.rawValue
+            case .liked: YouTubeAPI.likedID
+            }
+        }
+        var path: String {
+            switch self {
+            case .history: "feed/history"
+            case .later: "playlist?list=WL"
+            case .saved: "feed/playlists"
+            case .liked: "playlist?list=LL"
             }
         }
     }
 
     enum SubTab: String, CaseIterable, Hashable {
-        case videos, posts
-        var title: String { self == .videos ? "视频" : "帖子" }
+        case local = "本机关注", online = "账号订阅"
+        var title: String { rawValue }
     }
 
     /// YouTube 排行榜分区。
@@ -112,7 +119,6 @@ struct YouTubeSectionView: View {
         }
     }
 
-    static let trendingID = "system:trending"
     static let chartsID = "system:charts"
 
     let page: Page
@@ -120,12 +126,17 @@ struct YouTubeSectionView: View {
     @State private var account = YouTubeAccount.shared
     @State private var confirmLogout = false
     @Environment(\.openSettings) private var openSettings
-    /// 选中的分类 id（YouTubeCategoryStore）；默认“为你推荐”。
+    /// 首页选中的分类。
     @State private var selectedID = YouTubeCategoryStore.forYouID
     @State private var categories = YouTubeCategoryStore.shared
     @State private var managing = false
-    @State private var subTab: SubTab = .videos
-    @State private var postFeed: CommunityPostPresenter?
+    @State private var subTab: SubTab = .local
+    @State private var local = YouTubeLibrary.shared
+    @State private var newChannel = ""
+    @State private var invalidChannel = false
+    @State private var addingChannel = false
+    @State private var confirmHistory = false
+    @Environment(\.openYouTubeChannel) private var openChannel
     @State private var library: Library = .history
     @State private var query = ""
     @State private var submitted = ""
@@ -146,57 +157,155 @@ struct YouTubeSectionView: View {
     @AppStorage(RecTuning.watchCountWeightKey) private var watchCountWeight = 1.0
 
     var body: some View {
-        Group {
-            if needsLogin {
-                loginPrompt
-            } else if page == .subscriptions, submitted.isEmpty, subTab == .posts, let postFeed {
-                CommunityPostFeedView(
-                    presenter: postFeed,
-                    onSelectVideo: onSelect,
-                    topPadding: TwinSpacing.s,
-                    emptyMessage: "暂无订阅频道的社区帖子，可先浏览几个频道或稍后刷新"
-                ).id(ObjectIdentifier(postFeed))
-            } else if let feed {
-                VideoGridView(presenter: feed, onSelect: onSelect).id(ObjectIdentifier(feed))
+        VStack(spacing: 0) {
+            header
+            if account.sessionExpired, page == .home { expiredBanner }
+            contextualActions
+            if !submitted.isEmpty {
+                grid
+            } else if page == .subscriptions, subTab == .online, !loggedIn {
+                YouTubeAccessNotice(message: "连接 Google 账号后，可在这里查看你的订阅频道更新。", path: "feed/subscriptions")
+            } else if page == .subscriptions, subTab == .local, local.ids(.channels).isEmpty {
+                VStack(spacing: TwinSpacing.m) {
+                    Image(systemName: "rectangle.stack.badge.plus").font(.system(size: 36)).foregroundStyle(TwinTheme.youtubeText)
+                    Text("关注喜欢的频道").font(TwinFont.videoTitle)
+                    Text("在频道主页点「本机关注」，或添加频道网址。仅保存在这台 Mac 上。")
+                        .font(TwinFont.body).foregroundStyle(.secondary)
+                    featured
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if page == .library, library == .liked, !loggedIn {
+                YouTubeAccessNotice(message: "连接 Google 账号后，可在这里查看你点赞的视频。", path: library.path)
             } else {
-                TwinSkeletonGrid()
+                grid
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .safeAreaInset(edge: .top, spacing: 0) {
-            VStack(spacing: 0) {
-                header
-                if account.sessionExpired, page == .home { expiredBanner }
-            }
-        }
         .task(id: feedKey) { rebuildFeed() }
-        .onChange(of: account.isLoggedIn) { _, _ in
+        .onDisappear { feed?.cancel() }
+        .onChange(of: account.sessionVersion) { _, _ in
             selectedID = YouTubeCategoryStore.forYouID
+            searchFilter = account.dataAvailable ? .relevance : .uploadDate
         }
-        // 进入首页时按使用情况重排分类（不在眼前跳动）；选中的分类被隐藏 / 删除时回到“为你推荐”。
-        .onAppear { if page == .home { categories.refreshOrder() } }
+        .onAppear {
+            if !account.dataAvailable { searchFilter = .uploadDate }
+            if page == .home { categories.refreshOrder() }
+        }
         .onChange(of: categories.visible) { _, list in
             if !isSystemChip, !list.contains(where: { $0.id == selectedID }) { selectedID = YouTubeCategoryStore.forYouID }
         }
+        .confirmationDialog("清除本机观看记录？", isPresented: $confirmHistory) {
+            Button("清除记录", role: .destructive) { local.clearHistory() }
+        } message: { Text("只清除当前身份在此 Mac 上的观看列表，保留续播位置和收藏。") }
     }
 
-    /// 网页登录（Cookie）或浏览器 OAuth 登录任一即可。
+    @ViewBuilder private var grid: some View {
+        if let feed { VideoGridView(presenter: feed, onSelect: onSelect).id(ObjectIdentifier(feed)) }
+        else { TwinSkeletonGrid() }
+    }
+
+    private var featured: some View {
+        HStack(spacing: TwinSpacing.s) {
+            ForEach(YouTubePublicFeed.featured) { channel in
+                TwinChip(title: channel.title, selected: false, accent: TwinTheme.youtube) {
+                    openChannel(.init(id: channel.id, name: channel.title))
+                }
+                .help("进入 \(channel.title) 频道")
+            }
+        }.fixedSize()
+    }
+
+    @ViewBuilder private var contextualActions: some View {
+        if !submitted.isEmpty, !account.dataAvailable {
+            HStack {
+                Text("搜索范围为本机关注和公开频道。")
+                Spacer()
+                YouTubeSearchLink(query: submitted)
+            }.font(TwinFont.small).foregroundStyle(.secondary).padding(.horizontal, TwinSpacing.page)
+        } else if submitted.isEmpty {
+            switch page {
+            case .home where !account.dataAvailable:
+                HStack(spacing: TwinSpacing.s) {
+                    ScrollView(.horizontal, showsIndicators: false) { featured }
+                    Button { openAccounts() } label: {
+                        Label("启用全站搜索", systemImage: "magnifyingglass.badge.plus").font(TwinFont.label)
+                    }
+                    .buttonStyle(.link).fixedSize()
+                }.padding(.horizontal, TwinSpacing.page).padding(.vertical, TwinSpacing.xs)
+            case .subscriptions:
+                HStack(spacing: TwinSpacing.sPlus) {
+                    if subTab == .local {
+                        Button { addingChannel = true } label: { Label("添加频道", systemImage: "plus") }
+                            .popover(isPresented: $addingChannel) { channelForm }
+                        if !local.ids(.channels).isEmpty {
+                            Menu("已关注 \(local.ids(.channels).count) 个频道") {
+                                ForEach(local.ids(.channels), id: \.self) { id in
+                                    let label = local.channelName(id) ?? feed?.items.first(where: { $0.channelID == id })?.authorName
+                                    Button(label ?? id) {
+                                        openChannel(.init(id: id, name: label ?? ""))
+                                    }
+                                }
+                            }.fixedSize()
+                        }
+                    } else {
+                        Text("按订阅频道展示最新公开投稿").foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Link("在 YouTube 查看订阅", destination: URL(string: "https://www.youtube.com/feed/subscriptions")!)
+                }.font(TwinFont.small).padding(.horizontal, TwinSpacing.page).padding(.bottom, TwinSpacing.xs)
+            case .library:
+                HStack {
+                    Text(library == .liked ? "来自已授权的 Google 账号" : "仅此 Mac · \(loggedIn ? "当前账号" : "访客")")
+                        .foregroundStyle(.secondary)
+                    if library == .history, !local.ids(.watched).isEmpty {
+                        Button("清除…") { confirmHistory = true }.buttonStyle(.link)
+                    }
+                    Spacer()
+                    Link("在 YouTube 打开", destination: URL(string: "https://www.youtube.com/" + library.path)!)
+                }.font(TwinFont.small).padding(.horizontal, TwinSpacing.page).padding(.bottom, TwinSpacing.xs)
+            default: EmptyView()
+            }
+        }
+    }
+
+    private var channelForm: some View {
+        VStack(alignment: .leading, spacing: TwinSpacing.m) {
+            Text("添加公开频道").font(TwinFont.sectionTitle)
+            TextField("频道网址或 UC 开头的频道 ID", text: $newChannel)
+                .textFieldStyle(.roundedBorder).onSubmit(addChannel)
+            if invalidChannel { Text("请输入 youtube.com/channel/UC… 格式的网址。").foregroundStyle(.secondary) }
+            HStack {
+                Button("取消") { addingChannel = false }
+                Spacer()
+                Button("本机关注", action: addChannel).buttonStyle(.borderedProminent)
+            }
+        }.padding(TwinSpacing.l).frame(width: 340)
+    }
+
+    private func addChannel() {
+        guard let id = YouTubeAPI.channelID(newChannel) else { invalidChannel = true; return }
+        local.set(id, in: .channels, enabled: true)
+        Task { await YouTubeAPI.invalidateChannelInfoCache(channelID: id) }
+        invalidChannel = false
+        addingChannel = false
+        newChannel = ""
+    }
+
+    private func openAccounts() {
+        UserDefaults.standard.set("accounts", forKey: "settings.category")
+        openSettings()
+    }
+
     private var loggedIn: Bool { account.isLoggedIn }
-    /// 只有 OAuth 登录时，订阅与媒体库走官方 Data API（没有历史记录与稍后观看）。
     private var libraryTabs: [Library] { Library.allCases }
 
-    /// “为你推荐”始终可用：没有个人首页时用本机观看记录、喜欢与订阅推荐，什么都没有时是热门话题混排。
-    private var showsForYou: Bool { true }
-
-    private var needsLogin: Bool { page != .home && (!loggedIn || account.sessionExpired) }
-
     private var feedKey: String {
-        "\(page)|\(selectedID)|\(library.rawValue)|\(submitted)|\(searchFilter.rawValue)|\(account.sessionVersion)"
+        "\(subTab.rawValue)|\(page == .library ? local.revision : local.channelRevision)|\(page)|\(selectedID)|\(library.rawValue)|\(submitted)|\(searchFilter.rawValue)|\(account.sessionVersion)"
             + "|\(current?.queries.joined(separator: ",") ?? "")|\(topicSort.rawValue)|\(chartCategory.rawValue)|\(contentLanguage)"
             + (page == .home && isForYou ? "|\(recMode)|\(recPreset)|\(recPeriod)|\(recStrength)|\(smartRank)|\(antiClickbait)|\(durationPref)|\(watchTimeWeight)|\(watchCountWeight)" : "")
     }
 
     private func rebuildFeed() {
+        feed?.cancel()
         if !submitted.isEmpty {
             feed = .youtubeSearch(submitted, filter: searchFilter)
             return
@@ -204,9 +313,7 @@ struct YouTubeSectionView: View {
         switch page {
         case .home:
             let language = Self.resolvedLanguage(contentLanguage)
-            if selectedID == Self.trendingID {
-                feed = .youtubeTrending(language: language)
-            } else if selectedID == Self.chartsID {
+            if selectedID == Self.chartsID {
                 feed = .youtubeCharts(category: chartCategory, language: language)
             } else if let category = current {
                 if category.topic == .live {
@@ -216,19 +323,12 @@ struct YouTubeSectionView: View {
                     feed = .youtubeCategory(category.topic?.queries(language) ?? category.queries, filter: topicSort)
                 }
             } else {
-                feed = .youtubeHome(loggedIn: account.isLoggedIn && !account.sessionExpired)
+                feed = .youtubeHome(dataAvailable: account.dataAvailable)
             }
         case .subscriptions:
-            if account.isLoggedIn {
-                feed = .youtubeBrowse("FEsubscriptions")
-                postFeed = .youtubeFeed()
-            } else {
-                feed = nil
-                postFeed = nil
-            }
+            feed = .youtubeBrowse(subTab == .online ? YouTubeAPI.subscriptionsID : YouTubeAPI.localChannelsID)
         case .library:
-            if account.isLoggedIn { feed = .youtubeBrowse(library.browseID) }
-            else { feed = nil }
+            feed = .youtubeBrowse(library.browseID)
         }
     }
 
@@ -236,9 +336,9 @@ struct YouTubeSectionView: View {
         PageHeader {
             if !submitted.isEmpty {
                 HStack(spacing: TwinSpacing.s) {
-                    TwinBackButton { submitted = ""; query = ""; searchFilter = .relevance }
+                    TwinBackButton { submitted = ""; query = ""; searchFilter = account.dataAvailable ? .relevance : .uploadDate }
                     Text("搜索：\(submitted)").font(TwinFont.sectionTitle).lineLimit(1)
-                    if page == .home {
+                    if page == .home && account.dataAvailable {
                         Button {
                             if let id = categories.add(title: submitted, queries: [submitted]) { selectedID = id }
                             submitted = ""; query = ""
@@ -251,11 +351,13 @@ struct YouTubeSectionView: View {
                         .help("把这个搜索加到首页的分类里")
                     }
                     TwinFilterMenu(
-                        systemImage: "line.3.horizontal.decrease", options: YouTubeAPI.SearchFilter.allCases,
+                        systemImage: "line.3.horizontal.decrease", options: YouTubeAPI.SearchFilter.available(data: account.dataAvailable),
                         selection: $searchFilter, title: \.title)
                 }
             } else {
                 switch page {
+                case .home where !account.dataAvailable:
+                    Text("公开频道").font(TwinFont.sectionTitle).accessibilityAddTraits(.isHeader)
                 case .home:
                     // 话题条：图标 + 文字的胶囊；放不下时横向滚动，两端留出边距，选中的胶囊不会被裁掉。
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -264,10 +366,6 @@ struct YouTubeSectionView: View {
                                 title: Topic.forYou.title, systemImage: Topic.forYou.icon, selected: isForYou,
                                 accent: TwinTheme.youtube
                             ) { withAnimation(TwinMotion.quick) { selectedID = YouTubeCategoryStore.forYouID } }
-                            TwinChip(
-                                title: "热点", systemImage: "flame.fill", selected: selectedID == Self.trendingID,
-                                accent: TwinTheme.youtube
-                            ) { withAnimation(TwinMotion.quick) { selectedID = Self.trendingID } }
                             TwinChip(
                                 title: "排行榜", systemImage: "trophy.fill", selected: selectedID == Self.chartsID,
                                 accent: TwinTheme.youtube
@@ -296,23 +394,27 @@ struct YouTubeSectionView: View {
             HStack(spacing: TwinSpacing.sPlus) {
                 HStack(spacing: TwinSpacing.s) {
                     Image(systemName: "magnifyingglass").font(.system(size: TwinFont.Size.small, weight: .semibold))
-                    TextField("搜索 YouTube", text: $query)
+                    TextField(account.dataAvailable ? "搜索 YouTube" : "搜频道内容或粘贴链接", text: $query)
                         .textFieldStyle(.plain)
                         .font(TwinFont.body)
-                        .onSubmit { submitted = query.trimmingCharacters(in: .whitespaces) }
+                        .onSubmit {
+                            if let match = LinkRouter.parse(query), case .youtube = match.target { onSelect(match.cardItem) }
+                            else if let id = YouTubeAPI.channelID(query) { openChannel(.init(id: id)) }
+                            else { submitted = query.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        }
                 }
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, TwinSpacing.mPlus)
-                .frame(width: 240, height: 36)
+                .frame(minWidth: 165, idealWidth: 220, maxWidth: 232, minHeight: 36)
                 .twinGlass(in: Capsule(), interactive: true)
-                if page == .home, submitted.isEmpty {
+                if page == .home, submitted.isEmpty, account.dataAvailable {
                     if isForYou {
                         RecommendTunerButton(platform: .youtube)
                     } else if selectedID == Self.chartsID {
                         TwinFilterMenu(
                             systemImage: "trophy", options: ChartCategory.allCases,
                             selection: $chartCategory, title: \.title)
-                    } else if selectedID != Self.trendingID, current?.topic != .live {
+                    } else if current?.topic != .live {
                         // 分类页的排序：综合（几组搜索词穿插）/ 最新 / 最多观看 / 直播。
                         TwinFilterMenu(
                             systemImage: "arrow.up.arrow.down", options: YouTubeAPI.SearchFilter.allCases,
@@ -325,7 +427,7 @@ struct YouTubeSectionView: View {
     }
 
     private var isForYou: Bool { selectedID == YouTubeCategoryStore.forYouID }
-    private var isSystemChip: Bool { isForYou || selectedID == Self.trendingID || selectedID == Self.chartsID }
+    private var isSystemChip: Bool { isForYou || selectedID == Self.chartsID }
     /// 选中的分类；系统内置入口时为 nil。
     private var current: YouTubeCategory? { isSystemChip ? nil : categories.category(selectedID) }
 
@@ -371,7 +473,7 @@ struct YouTubeSectionView: View {
         }
     }
 
-    /// 账号菜单：已登录时显示状态与“退出登录…”（需确认，避免点一下就退出）；未登录时去浏览器登录 / 导入。
+    /// 账号菜单：用户配置始终由「账号」页管理。
     private var accountButton: some View {
         Menu {
             if loggedIn {
@@ -379,8 +481,8 @@ struct YouTubeSectionView: View {
                 Divider()
                 Button("退出登录…", role: .destructive) { confirmLogout = true }
             } else {
-                Button("在默认浏览器中登录 YouTube") { BrowserCookieImporter.openSignInPage() }
-                Button("导入浏览器的登录…") { openSettings() }
+                Button("连接 Google 账号…") { openAccounts() }
+                Button("配置 YouTube Data API…") { openAccounts() }
             }
         } label: {
             Image(systemName: loggedIn ? "person.crop.circle.fill" : "person.crop.circle")
@@ -398,18 +500,18 @@ struct YouTubeSectionView: View {
         .confirmationDialog("退出 YouTube 账号？", isPresented: $confirmLogout) {
             Button("退出登录", role: .destructive) { Task { await account.logout() } }
         } message: {
-            Text("退出后需要重新在浏览器登录并导入。")
+            Text("断开本机连接并请求 Google 撤销授权。")
         }
     }
 
-    /// 登录过期：首页仍可看话题与替代推荐，顶部提示重新导入。
+    /// 登录过期时允许继续查看公开内容。
     private var expiredBanner: some View {
         HStack(spacing: TwinSpacing.sPlus) {
             Image(systemName: "exclamationmark.circle.fill").foregroundStyle(TwinTheme.youtubeText)
-            Text("YouTube 登录已过期，个人推荐、订阅和媒体库暂时不可用。在浏览器里打开 YouTube 确认已登录，再重新导入。")
+            Text("Google 授权已过期。可继续浏览公开频道，重新连接后可查看订阅和点赞。")
                 .font(TwinFont.meta).foregroundStyle(.secondary).lineLimit(2)
             Spacer(minLength: 8)
-            Button("重新导入…") { openSettings() }
+            Button("重新连接…") { openAccounts() }
                 .buttonStyle(.borderedProminent).tint(TwinTheme.youtube).controlSize(.small)
         }
         .padding(.horizontal, TwinSpacing.mPlus).padding(.vertical, TwinSpacing.sPlus)
@@ -417,273 +519,79 @@ struct YouTubeSectionView: View {
         .padding(.horizontal, 20).padding(.bottom, TwinSpacing.s)
     }
 
-    private var loginPrompt: some View {
-        VStack(spacing: TwinSpacing.mPlus) {
-            Image(systemName: "play.rectangle.on.rectangle").font(.system(size: 40)).foregroundStyle(.secondary)
-            if account.sessionExpired {
-                Text("YouTube 登录已过期（浏览器里的登录已更新或已退出）").font(TwinFont.body.weight(.medium))
-            }
-            Text(page == .subscriptions ? "登录后查看订阅的频道更新" : "登录后查看历史记录、稍后观看和喜欢的视频")
-                .font(TwinFont.body).foregroundStyle(.secondary)
-            YouTubeBrowserLogin(compact: true).frame(maxWidth: 460)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
 }
 
-/// continuation token 在两次请求之间保留；刷新（第 1 页）时清空。
-private actor YouTubeContinuation {
-    var token: String?
-    func set(_ t: String?) { token = t }
+extension FeedPresenter.FeedPage {
+    init(youtube page: YouTubePage) {
+        self.init(items: page.videos.map { VideoCardItem(youtube: $0) },
+                  noMore: page.continuation == nil, next: .init(token: page.continuation),
+                  notice: page.notice, emptyMessage: page.emptyMessage)
+    }
 }
 
 extension FeedPresenter {
     static func youtubeBrowse(_ browseID: String, params: String? = nil) -> FeedPresenter {
-        let box = YouTubeContinuation()
-        return FeedPresenter { page, _ in
-            if page == 1 { await box.set(nil) }
-            let result = try await YouTubeAPI.browse(
-                browseID, params: page == 1 ? params : nil, continuation: page == 1 ? nil : await box.token)
-            await box.set(result.continuation)
-            // YouTube 只回了提示、没有视频：把提示显示出来，而不是一片空白。
-            if page == 1, result.videos.isEmpty {
-                let base = result.notice ?? "YouTube 这里暂时没有内容。"
-                throw BiliError(
-                    message: base + (browseID == "FEwhat_to_watch"
-                        ? "\n\n（YouTube 在账号关闭“观看记录”时不提供首页推荐：可在 YouTube 开启观看记录，或先看看上面的话题。）"
-                        : ""),
-                    code: -1)
-            }
-            return FeedPage(items: result.videos.map { VideoCardItem(youtube: $0) }, noMore: result.continuation == nil)
+        FeedPresenter(unfiltered: true) { page, refresh, cursor in
+            let result = try await YouTubeAPI.browse(browseID, params: page == 1 ? params : nil,
+                                                     continuation: cursor.token, refresh: refresh)
+            return FeedPage(youtube: result)
         }
     }
 
-    /// 首页“为你推荐”：先用 YouTube 的个人首页；YouTube 不给推荐（账号关闭了观看记录、未登录）时，
-    /// 改用“种子视频的相关推荐”自己拼一个推荐流：种子是本机观看记录、喜欢的视频与订阅的最新视频。
-    static func youtubeHome(loggedIn: Bool) -> FeedPresenter {
+    static func youtubeHome(dataAvailable: Bool) -> FeedPresenter {
         let config = RecConfig.current(.youtube)
-        let presenter = config.mode != .official
-            ? youtubeTuned(config, loggedIn: loggedIn) : youtubeHomeOfficial(loggedIn: loggedIn)
+        let presenter: FeedPresenter
+        if dataAvailable, config.mode != .official {
+            presenter = youtubeTuned(config)
+        } else {
+            presenter = FeedPresenter { _, refresh, cursor in
+                let result = try await YouTubeAPI.publicHome(continuation: cursor.token, refresh: refresh)
+                return FeedPage(youtube: result)
+            }
+        }
         presenter.recommendPlatform = .youtube
         presenter.refine = { RecTuning.refine($0, platform: .youtube) }
         return presenter
     }
 
-    /// 推荐调节打开时的首页：按设置的来源混排；强度不到 100 且已登录时穿插 YouTube 的个人首页。
-    private static func youtubeTuned(_ config: RecConfig, loggedIn: Bool) -> FeedPresenter {
-        let box = YouTubeContinuation()
+    /// 用户设置的本机推荐，与公开频道混排。
+    private static func youtubeTuned(_ config: RecConfig) -> FeedPresenter {
         let mixers = MixerBox()
-        return FeedPresenter { page, _ in
+        return FeedPresenter { page, refresh, cursor in
             if page == 1 {
-                await box.set(nil)
-                await mixers.set(YouTubeRecPlan.mixer(config))
+                let mixer = await YouTubeRecPlan.mixer(config)
+                try Task.checkCancellation()
+                await mixers.set(mixer)
             }
-            var official: [VideoCardItem] = []
-            if loggedIn, config.strength < 100 {
-                let token = await box.token
-                if page == 1 || token != nil {
-                    let result = try? await YouTubeAPI.browse("FEwhat_to_watch", continuation: page == 1 ? nil : token)
-                    await box.set(result?.continuation)
-                    official = (result?.videos ?? []).map { VideoCardItem(youtube: $0) }
-                }
+            let mixer = await mixers.mixer
+            var source = FeedPage(items: [], noMore: true)
+            if (mixer == nil || config.strength < 100), (page == 1 || cursor.token != nil) {
+                let batch = try await YouTubeAPI.publicHome(continuation: cursor.token, refresh: refresh)
+                source = FeedPage(youtube: batch)
             }
-            guard let mixer = await mixers.mixer else {
-                // 画像还是空的：没有可用的来源。
-                if official.isEmpty {
-                    throw BiliError(message: "还没有足够的观看记录来生成画像。\n\n看几个视频后再试，或在右上角“推荐调节”里换成预设频道 / 破除茧房。", code: -1)
-                }
-                let token = await box.token
-                return FeedPage(items: official, noMore: token == nil)
+            guard let mixer else {
+                source.notice = "还没有足够的观看记录，先展示公开频道。"
+                return source
             }
-            let items = await mixer.page(official: official, strength: config.strength, size: 24)
+            try Task.checkCancellation()
+            let items = await mixer.page(official: source.items, strength: config.strength, size: 24)
             let exhausted = await mixer.exhausted
-            return FeedPage(items: items, noMore: items.isEmpty || (official.isEmpty && exhausted))
+            source.items = items
+            source.noMore = source.noMore && (items.isEmpty || exhausted)
+            return source
         }
     }
 
-    static func youtubeHomeOfficial(loggedIn: Bool) -> FeedPresenter {
-        let box = YouTubeContinuation()
-        let recommender = YouTubeRecommender()
-        return FeedPresenter { page, _ in
-            if page == 1 {
-                await box.set(nil)
-                await recommender.reset()
-                let result = try? await YouTubeAPI.browse("FEwhat_to_watch")
-                if let result, !result.videos.isEmpty {
-                    await box.set(result.continuation)
-                    return FeedPage(items: result.videos.map { VideoCardItem(youtube: $0) }, noMore: result.continuation == nil)
-                }
-                await recommender.prepare(loggedIn: loggedIn)
-                let items = await recommender.nextPage()
-                if items.isEmpty {
-                    throw BiliError(
-                        message: (result?.notice ?? "YouTube 这里暂时没有内容。")
-                            + "\n\n（YouTube 在账号关闭“观看记录”时不提供首页推荐；看几个视频后这里会按你看过、喜欢和订阅的视频推荐。）",
-                        code: -1)
-                }
-                return FeedPage(items: items, noMore: await recommender.exhausted)
-            }
-            if await recommender.active {
-                return FeedPage(items: await recommender.nextPage(), noMore: await recommender.exhausted)
-            }
-            guard let token = await box.token else { return FeedPage(items: [], noMore: true) }
-            let result = try await YouTubeAPI.browse("FEwhat_to_watch", continuation: token)
-            await box.set(result.continuation)
-            return FeedPage(items: result.videos.map { VideoCardItem(youtube: $0) }, noMore: result.continuation == nil)
-        }
-    }
-
-    /// 分类页：综合排序时把几组搜索词的结果穿插成一个流，并打散相同频道；其余排序用第一组词的搜索。
+    /// 每页只使用一个搜索请求，避免在用户打开一个话题时耗尽项目配额。
     static func youtubeCategory(_ queries: [String], filter: YouTubeAPI.SearchFilter) -> FeedPresenter {
-        guard filter == .relevance, queries.count > 1 else { return youtubeSearch(queries.first ?? "", filter: filter) }
-        let box = MixerBox()
-        let presenter = FeedPresenter { page, _ in
-            if page == 1 {
-                await box.set(FeedMixer(sources: queries.map { YouTubeRecPlan.search($0, label: "") }))
-            }
-            guard let mixer = await box.mixer else { return FeedPage(items: [], noMore: true) }
-            let items = await mixer.take(24)
-            let exhausted = await mixer.exhausted
-            if page == 1, items.isEmpty { throw BiliError(message: "YouTube 这里暂时没有内容。", code: -1) }
-            return FeedPage(items: items, noMore: items.isEmpty || exhausted)
-        }
-        presenter.refine = { RecTuning.diversify($0, cap: 2) }
-        return presenter
+        youtubeSearch(queries.first ?? "", filter: filter)
     }
 
     static func youtubeSearch(_ query: String, filter: YouTubeAPI.SearchFilter = .relevance) -> FeedPresenter {
-        let box = YouTubeContinuation()
-        return FeedPresenter { page, _ in
-            if page == 1 { await box.set(nil) }
-            let result = try await YouTubeAPI.search(
-                query, filter: filter, continuation: page == 1 ? nil : await box.token)
-            await box.set(result.continuation)
-            return FeedPage(items: result.videos.map { VideoCardItem(youtube: $0) }, noMore: result.continuation == nil)
+        FeedPresenter { _, refresh, cursor in
+            let result = try await YouTubeAPI.search(query, filter: filter, continuation: cursor.token, refresh: refresh)
+            return FeedPage(youtube: result)
         }
-    }
-}
-
-/// 本机的 YouTube 观看记录（在 App 里打开过的视频，最新在前，最多 60 条）。
-/// 只存视频编号，用作首页推荐的种子；YouTube 账号的观看记录不受影响。
-enum YouTubeWatchHistory {
-    private static let key = "youtube.watchHistory"
-
-    static var ids: [String] { UserDefaults.standard.stringArray(forKey: key) ?? [] }
-
-    static func add(_ id: String) {
-        var list = ids.filter { $0 != id }
-        list.insert(id, at: 0)
-        UserDefaults.standard.set(Array(list.prefix(60)), forKey: key)
-    }
-}
-
-/// YouTube 不给首页推荐时的替代推荐：取种子视频（看过 → 喜欢 → 订阅，交替排列）的“相关推荐”，
-/// 每页取 5 个种子并发请求，结果轮流穿插、去重，并去掉看过的视频。
-private actor YouTubeRecommender {
-    struct Seed {
-        let id: String
-        let reason: String
-    }
-
-    private var seeds: [Seed] = []
-    private var cursor = 0
-    private var seen: Set<String> = []
-    private(set) var active = false
-
-    /// 种子用完后接着是热门话题混排。
-    var exhausted: Bool { cursor >= seeds.count && mixQueries.isEmpty }
-
-    func reset() {
-        seeds = []
-        cursor = 0
-        seen = []
-        active = false
-        mixQueries = ["music", "gaming", "technology", "news today", "anime", "sports highlights", "movie trailer", "travel vlog"]
-    }
-
-    func prepare(loggedIn: Bool) async {
-        active = true
-        let history = YouTubeWatchHistory.ids
-        seen = Set(history)
-        var watched = history.prefix(20).map { Seed(id: $0, reason: "看过的视频相关") }
-        var liked: [Seed] = []
-        var subscribed: [Seed] = []
-        if loggedIn {
-            async let likedResult = try? YouTubeAPI.browse("VLLL")
-            async let subsResult = try? YouTubeAPI.browse("FEsubscriptions")
-            let likedPage = await likedResult, subsPage = await subsResult
-            liked = likedPage?.videos.prefix(15).map { Seed(id: $0.id, reason: "喜欢的视频相关") } ?? []
-            subscribed = subsPage?.videos.filter { !$0.isLive }.prefix(15).map { Seed(id: $0.id, reason: "订阅频道相关") } ?? []
-        }
-        // 交替：看过、喜欢、订阅……
-        var ordered: [Seed] = []
-        var ids: Set<String> = []
-        while !watched.isEmpty || !liked.isEmpty || !subscribed.isEmpty {
-            for i in 0..<3 {
-                let next: Seed? = switch i {
-                case 0: watched.isEmpty ? nil : watched.removeFirst()
-                case 1: liked.isEmpty ? nil : liked.removeFirst()
-                default: subscribed.isEmpty ? nil : subscribed.removeFirst()
-                }
-                if let next, ids.insert(next.id).inserted { ordered.append(next) }
-            }
-        }
-        seeds = ordered
-    }
-
-    /// 没有任何种子（未登录或登录过期，也没在 App 里看过）：几个热门话题的搜索结果穿插成一页。
-    private var mixQueries = ["music", "gaming", "technology", "news today", "anime", "sports highlights", "movie trailer", "travel vlog"]
-
-    private func topicMix() async -> [VideoCardItem] {
-        let batch = Array(mixQueries.prefix(4))
-        mixQueries.removeFirst(batch.count)
-        let lists = await withTaskGroup(of: (Int, [YouTubeVideo]).self) { group in
-            for (i, q) in batch.enumerated() {
-                group.addTask { (i, (try? await YouTubeAPI.search(q))?.videos ?? []) }
-            }
-            var out = [[YouTubeVideo]](repeating: [], count: batch.count)
-            for await (i, list) in group { out[i] = list }
-            return out
-        }
-        var items: [VideoCardItem] = []
-        var round = 0
-        while lists.contains(where: { round < $0.count }) {
-            for list in lists where round < list.count {
-                if seen.insert(list[round].id).inserted { items.append(VideoCardItem(youtube: list[round])) }
-            }
-            round += 1
-        }
-        return items
-    }
-
-    func nextPage() async -> [VideoCardItem] {
-        if cursor >= seeds.count { return mixQueries.isEmpty ? [] : await topicMix() }
-        // 一页至少凑出一些内容（种子没有相关推荐时继续往后取）。
-        var items: [VideoCardItem] = []
-        while items.count < 12, cursor < seeds.count {
-            let batch = Array(seeds[cursor..<min(cursor + 5, seeds.count)])
-            cursor += batch.count
-            let lists = await withTaskGroup(of: (Int, [YouTubeVideo]).self) { group in
-                for (i, seed) in batch.enumerated() {
-                    group.addTask { (i, (try? await YouTubeAPI.watchInfo(seed.id))?.related ?? []) }
-                }
-                var out = [[YouTubeVideo]](repeating: [], count: batch.count)
-                for await (i, list) in group { out[i] = Array(list.prefix(12)) }
-                return out
-            }
-            var round = 0
-            while lists.contains(where: { round < $0.count }) {
-                for (i, list) in lists.enumerated() where round < list.count {
-                    let video = list[round]
-                    guard seen.insert(video.id).inserted else { continue }
-                    var item = VideoCardItem(youtube: video)
-                    if !video.isLive { item.reason = batch[i].reason }
-                    items.append(item)
-                }
-                round += 1
-            }
-        }
-        return items
     }
 }
 
@@ -691,77 +599,65 @@ extension VideoCardItem {
     init(youtube video: YouTubeVideo) {
         self.init(
             id: "youtube-\(video.id)", cover: URL(string: video.thumbnail), title: video.title,
-            author: [video.channel, video.published].filter { !$0.isEmpty }.joined(separator: "·"),
+            author: [video.channel, video.published].filter { !$0.isEmpty }.joined(separator: " · "),
             viewCount: video.views, danmakuCount: "", rightBottomBadge: video.isLive ? "直播" : video.duration,
             reason: video.isLive ? "直播中" : "", promotionMark: nil, target: .youtube(id: video.id))
         durationSeconds = video.isLive ? nil : Self.seconds(video.duration)
         authorName = video.channel
+        channelID = video.channelID
     }
 }
 
 extension FeedPresenter {
-    /// YouTube 热点流：YouTube 已下线旧版 `FEtrending`（返回 400 INVALID_ARGUMENT），直接并发聚合高热度最新视频流。
-    static func youtubeTrending(language: String) -> FeedPresenter {
-        FeedPresenter { _, _ in
-            let queries = YouTubeSectionView.ChartCategory.all.queries(language)
-            let lists = await withTaskGroup(of: (Int, [YouTubeVideo]).self) { group in
-                for (i, q) in queries.enumerated() {
-                    group.addTask { (i, (try? await YouTubeAPI.search(q, filter: .uploadDate))?.videos ?? []) }
-                }
-                var out = [[YouTubeVideo]](repeating: [], count: queries.count)
-                for await (i, list) in group { out[i] = list }
-                return out
-            }
-            var seen = Set<String>()
-            var items: [VideoCardItem] = []
-            var round = 0
-            while lists.contains(where: { round < $0.count }) {
-                for list in lists where round < list.count {
-                    let v = list[round]
-                    guard seen.insert(v.id).inserted else { continue }
-                    var card = VideoCardItem(youtube: v)
-                    if card.reason.isEmpty { card.reason = "热点趋势" }
-                    items.append(card)
-                }
-                round += 1
-            }
-            if items.isEmpty {
-                throw BiliError(message: "YouTube 热点加载失败，请检查网络连接后重试", code: -1)
-            }
-            return FeedPage(items: items, noMore: true)
-        }
-    }
-
-    /// YouTube 排行榜：按所选分区拉取高播放榜单并标注 TOP 排名。
     static func youtubeCharts(category: YouTubeSectionView.ChartCategory, language: String) -> FeedPresenter {
-        FeedPresenter { _, _ in
-            let queries = category.queries(language)
-            let lists = await withTaskGroup(of: (Int, [YouTubeVideo]).self) { group in
-                for (i, q) in queries.enumerated() {
-                    group.addTask { (i, (try? await YouTubeAPI.search(q, filter: .viewCount))?.videos ?? []) }
-                }
-                var out = [[YouTubeVideo]](repeating: [], count: queries.count)
-                for await (i, list) in group { out[i] = list }
-                return out
-            }
-            var seen = Set<String>()
-            var items: [VideoCardItem] = []
-            var round = 0
-            while lists.contains(where: { round < $0.count }), items.count < 40 {
-                for list in lists where round < list.count && items.count < 40 {
-                    let v = list[round]
-                    guard !v.isLive, seen.insert(v.id).inserted else { continue }
-                    var card = VideoCardItem(youtube: v)
-                    card.reason = "TOP \(items.count + 1)"
-                    items.append(card)
-                }
-                round += 1
-            }
-            if items.isEmpty {
-                throw BiliError(message: "YouTube 排行榜加载失败，请检查网络连接后重试", code: -1)
-            }
-            return FeedPage(items: items, noMore: true)
+        let code: String? = switch category {
+        case .all: nil
+        case .gaming: "20"
+        case .knowledge: "27"
+        case .movies: "1"
+        case .music: "10"
+        case .tech: "28"
+        }
+        return FeedPresenter { _, _, cursor in
+            let result = try await YouTubeAPI.charts(category: code, language: language, continuation: cursor.token)
+            return FeedPage(youtube: result)
         }
     }
 }
 
+struct YouTubeSearchLink: View {
+    let query: String
+    var body: some View {
+        if let url = Self.url(for: query) { Link("在 YouTube 搜索全站", destination: url) }
+    }
+    static func url(for query: String) -> URL? {
+        var parts = URLComponents(string: "https://www.youtube.com/results")
+        parts?.queryItems = [.init(name: "search_query", value: query)]
+        return parts?.url
+    }
+}
+
+struct YouTubeAccessNotice: View {
+    let message: String
+    let path: String
+    var offersSetup = true
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        VStack(spacing: TwinSpacing.m) {
+            Image(systemName: "play.rectangle").font(.system(size: 34)).foregroundStyle(TwinTheme.youtubeText)
+            Text(message).font(TwinFont.body).multilineTextAlignment(.center)
+            HStack(spacing: TwinSpacing.m) {
+                if offersSetup {
+                    Button("连接 YouTube…") {
+                        UserDefaults.standard.set("accounts", forKey: "settings.category")
+                        openSettings()
+                    }
+                }
+                if let url = URL(string: "https://www.youtube.com/" + path) {
+                    Link(destination: url) { Label("在 YouTube 打开", systemImage: "arrow.up.right.square") }
+                }
+            }
+        }.padding(TwinSpacing.l).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}

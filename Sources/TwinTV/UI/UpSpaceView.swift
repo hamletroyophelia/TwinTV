@@ -366,7 +366,7 @@ struct UpSpaceView: View {
             }
             .buttonStyle(.twinPress)
             .onHover { playAllHovered = $0 }
-            .disabled(presenter.items.isEmpty)
+            .disabled(presenter.state == .loading || presenter.isRefreshing)
         }
         .padding(.horizontal, TwinSpacing.page)
         .padding(.top, TwinSpacing.s)
@@ -425,20 +425,14 @@ struct UpSpaceView: View {
     }
 
     private func playAll(in playlist: SpacePlaylist, presenter: FeedPresenter) {
-        let cards = presenter.items.filter { !$0.isAd }
-        guard let firstCard = cards.first else { return }
-        let queueItems = cards.compactMap { PlayQueueItem(card: $0) }
-        guard let firstQueued = queueItems.first else {
-            onSelect(firstCard)
+        let queue = PlayQueueStore.shared
+        guard let first = queue.startPlaylist(presenter.items, next: presenter.playlistNext) else {
+            toasts.show("没有可播放的视频，原清单已保留", kind: .error)
             return
         }
-        PlayQueueStore.shared.clear()
-        for item in queueItems {
-            PlayQueueStore.shared.append(item)
-        }
-        PlayQueueStore.shared.markPlaying(kind: firstQueued.kind)
-        toasts.show("已将「\(playlist.title)」的 \(queueItems.count) 个视频加入播放清单", kind: .success)
-        onSelect(firstCard)
+        let message = queue.filling ? "正在加载「\(playlist.title)」的后续视频" : "已加入 \(queue.items.count) 个视频"
+        toasts.show(message, kind: .success)
+        onSelect(first)
     }
 
     private func copyProfileLink() {

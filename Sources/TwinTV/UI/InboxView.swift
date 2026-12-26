@@ -1,7 +1,7 @@
 import SwiftUI
 
 // 消息：回复我的、@我的、收到的赞。移植自 wiliwili `msg_feed_reply/at/like`（`source/api/mine_api.cpp`）
-// 与 `InboxFeed`。私信（聊天）未做。
+// 与 `InboxFeed`，延用仅提供互动通知的产品范围。
 
 /// 一条消息（三种消息共用）：谁、做了什么、对哪条内容。
 struct InboxFeedItem: Identifiable, Hashable, Sendable {
@@ -13,6 +13,17 @@ struct InboxFeedItem: Identifiable, Hashable, Sendable {
     let target: String
     let uri: String
     let time: Int
+
+    var destination: URL? {
+        var value = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix("//") { value = "https:" + value }
+        guard var parts = URLComponents(string: value), let host = parts.host?.lowercased(),
+              host == "bilibili.com" || host.hasSuffix(".bilibili.com"),
+              ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
+              parts.user == nil, parts.password == nil, parts.port == nil || parts.port == 443 else { return nil }
+        parts.scheme = "https"
+        return parts.url
+    }
 }
 
 /// 对应 `MsgFeedCursor`：按 (id, time) 游标翻页。
@@ -64,12 +75,12 @@ struct InboxPage: Decodable, Sendable {
             cursorID = cur.uint64(.id)
             cursorTime = cur.int(.time)
         }
-        items = raws.map { r in
+        items = raws.filter { $0.id > 0 }.map { r in
             let names = r.user.map { [$0.nickname] } ?? r.users.map(\.nickname)
             let avatar = r.user?.avatar ?? r.users.first?.avatar ?? ""
             let detail = r.item
             return InboxFeedItem(
-                id: r.id, users: names, avatar: avatar,
+                id: r.id, users: names.filter { !$0.isEmpty }, avatar: avatar,
                 action: r.counts > 1 ? "等\(r.counts)人" : "",
                 content: detail?.sourceContent ?? "", target: detail?.title ?? "", uri: detail?.uri ?? "",
                 time: r.time)
@@ -97,101 +108,150 @@ extension BiliAPI {
     }
 }
 
-@MainActor
-@Observable
+@MainActor @Observable
 final class InboxModel {
+    typealias Load = @Sendable (BiliAPI.InboxKind, UInt64, Int) async throws -> InboxPage
     let kind: BiliAPI.InboxKind
+    private let fetch: Load
     private(set) var items: [InboxFeedItem] = []
     private(set) var isEnd = false
     private(set) var loading = false
     private(set) var error: String?
     private var cursor: (UInt64, Int) = (0, 0)
+    private var seen = Set<UInt64>()
+    private var cursors = Set<String>()
+    private var generation = 0
+    private var retryRefresh = false
+    @ObservationIgnored private var task: Task<Void, Never>?
 
-    init(kind: BiliAPI.InboxKind) { self.kind = kind }
+    init(kind: BiliAPI.InboxKind, fetch: @escaping Load = BiliAPI.getInbox) {
+        self.kind = kind
+        self.fetch = fetch
+    }
 
-    func loadMore() {
-        guard !loading, !isEnd else { return }
+    func cancel() {
+        generation &+= 1
+        task?.cancel()
+        task = nil
+        loading = false
+    }
+
+    func retry() { loadMore(refresh: retryRefresh) }
+    func waitForLoad() async { await task?.value }
+
+    func loadMore(refresh: Bool = false) {
+        if refresh { cancel() }
+        guard !loading, refresh || !isEnd else { return }
         loading = true
-        Task {
+        error = nil
+        retryRefresh = refresh
+        let token = generation
+        let position = refresh ? (UInt64(0), 0) : cursor
+        task = Task { [weak self, fetch, kind] in
+            defer {
+                if let self, generation == token {
+                    loading = false
+                    task = nil
+                }
+            }
             do {
-                let page = try await BiliAPI.getInbox(kind, id: cursor.0, time: cursor.1)
-                items += page.items
-                isEnd = page.isEnd || page.items.isEmpty
+                let page = try await fetch(kind, position.0, position.1)
+                guard let self, !Task.isCancelled, generation == token else { return }
+                if refresh { items = []; seen = []; cursors = [] }
+                items += page.items.filter { seen.insert($0.id).inserted }
+                let next = "\(page.cursorID):\(page.cursorTime)"
+                isEnd = page.isEnd || page.items.isEmpty || (page.cursorID == 0 && page.cursorTime == 0)
+                    || !cursors.insert(next).inserted
                 cursor = (page.cursorID, page.cursorTime)
             } catch {
-                self.error = (error as? BiliError)?.message ?? error.localizedDescription
+                guard let self, generation == token, !error.isCancellation else { return }
+                self.error = error.twinUserMessage
             }
-            loading = false
         }
     }
 }
 
-/// 消息页，照 wiliwili `inbox_view.xml`：顶部“回复我的 / @我的 / 收到的赞”，下方消息列表。
 struct InboxView: View {
-    let onOpenVideo: (String) -> Void
+    let onOpen: (VideoCardItem) -> Void
     let onClose: () -> Void
     @State private var kind: BiliAPI.InboxKind = .reply
-    @State private var models: [BiliAPI.InboxKind: InboxModel] = [:]
+    @State private var models = BiliAPI.InboxKind.allCases.map { InboxModel(kind: $0) }
+    private var selected: InboxModel { models.first { $0.kind == kind } ?? models[0] }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Button(action: onClose) { Image(systemName: "chevron.left").font(TwinFont.sectionTitle) }
-                    .buttonStyle(.twinPress)
-                TwinTabBar(tabs: BiliAPI.InboxKind.allCases, selection: $kind, title: \.title)
+            HStack(spacing: TwinSpacing.m) {
+                Text("互动消息").font(TwinFont.sectionTitle)
                 Spacer()
-            }
-            .padding(.horizontal, TwinSpacing.xl).padding(.top, 36).padding(.bottom, TwinSpacing.s)
+                TwinIconButton(systemImage: "arrow.clockwise", help: "刷新消息") { selected.loadMore(refresh: true) }
+                    .disabled(selected.loading)
+                Button("完成", action: onClose).keyboardShortcut(.cancelAction)
+            }.padding(.horizontal, TwinSpacing.xl).padding(.top, TwinSpacing.l)
+            TwinTabBar(tabs: BiliAPI.InboxKind.allCases, selection: $kind, title: \.title)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, TwinSpacing.l).padding(.vertical, TwinSpacing.s)
             Divider()
             if AccountModel.shared.isLoggedIn {
-                list(model(for: kind)).id(kind)
+                list(selected).id(kind)
             } else {
-                Text("请先在“我的”页面扫码登录").foregroundStyle(TwinTheme.fontGrey)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                TwinEmptyState(systemImage: "person.crop.circle", message: "登录哔哩哔哩后即可查看消息")
             }
         }
+        .frame(width: 680, height: 472)
         .background(TwinTheme.background)
-        .onExitCommand { onClose() }
-    }
-
-    private func model(for kind: BiliAPI.InboxKind) -> InboxModel {
-        if let m = models[kind] { return m }
-        let m = InboxModel(kind: kind)
-        DispatchQueue.main.async { models[kind] = m }
-        return m
+        .onDisappear { models.forEach { $0.cancel() } }
+        .onChange(of: AccountModel.shared.scope) { onClose() }
     }
 
     private func list(_ m: InboxModel) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 ForEach(m.items) { item in
-                    Button { open(item) } label: { row(item) }.buttonStyle(.twinPress)
-                        .onAppear { if item.id == m.items.last?.id { m.loadMore() } }
+                    Group {
+                        if let url = item.destination, let target = LinkRouter.parse(url) {
+                            Button { onOpen(target.cardItem) } label: { row(item) }
+                                .buttonStyle(.twinPress)
+                        } else if let url = item.destination {
+                            Link(destination: url) {
+                                HStack(spacing: 0) {
+                                    row(item)
+                                    Image(systemName: "arrow.up.right").foregroundStyle(.secondary).padding(.trailing, TwinSpacing.l)
+                                }
+                            }.buttonStyle(.plain).help("在哔哩哔哩网站上查看")
+                        } else { row(item) }
+                    }
                     Divider().padding(.leading, 68)
                 }
                 Group {
-                    if let error = m.error { Text(error) }
-                    else if m.loading { ProgressView().controlSize(.small) }
-                    else if m.isEnd { Text(m.items.isEmpty ? "暂无消息" : "没有更多了") }
+                    if let error = m.error {
+                        Text(error)
+                        Button("重试") { m.retry() }
+                    } else if m.loading { ProgressView().controlSize(.small) }
+                    else if m.isEnd {
+                        if m.items.isEmpty {
+                            TwinEmptyState(systemImage: "bell", message: "暂无\(m.kind.title)消息")
+                                .padding(.top, TwinSpacing.xl)
+                        } else { Text("已显示全部消息") }
+                    } else { Button("加载更多") { m.loadMore() } }
                 }
                 .font(TwinFont.small).foregroundStyle(TwinTheme.fontGrey)
                 .frame(maxWidth: .infinity).padding(TwinSpacing.l)
             }
         }
-        .onAppear { if m.items.isEmpty { m.loadMore() } }
+        .onAppear { if m.items.isEmpty, m.error == nil { m.loadMore() } }
     }
 
     private func row(_ item: InboxFeedItem) -> some View {
         HStack(alignment: .top, spacing: TwinSpacing.m) {
             RemoteImage(url: BiliImage.url(item.avatar, BiliImage.faceExt), width: 64)
                 .background(TwinTheme.placeholder)
-            .frame(width: 40, height: 40).clipShape(Circle())
+                .frame(width: 40, height: 40).clipShape(Circle())
             VStack(alignment: .leading, spacing: TwinSpacing.xs) {
                 HStack(spacing: TwinSpacing.xs) {
-                    Text(item.users.prefix(3).joined(separator: "、")).font(TwinFont.subTab)
+                    Text(item.users.isEmpty ? "哔哩哔哩用户" : item.users.prefix(3).joined(separator: "、")).font(TwinFont.subTab).lineLimit(1)
                     if !item.action.isEmpty { Text(item.action).foregroundStyle(TwinTheme.fontGrey) }
                     Spacer()
-                    Text(TwinFormat.sec2date(item.time)).font(TwinFont.caption).foregroundStyle(TwinTheme.fontGrey)
+                    if item.time > 0 { Text(TwinFormat.sec2date(item.time)).font(TwinFont.caption).foregroundStyle(TwinTheme.fontGrey) }
                 }
                 if !item.content.isEmpty { Text(item.content).font(TwinFont.body).lineLimit(3) }
                 if !item.target.isEmpty {
@@ -203,14 +263,5 @@ struct InboxView: View {
         }
         .padding(.horizontal, TwinSpacing.xl).padding(.vertical, TwinSpacing.m)
         .contentShape(Rectangle())
-    }
-
-    /// 消息指向视频时在应用内打开，否则交给浏览器（与上游一致）。
-    private func open(_ item: InboxFeedItem) {
-        if let range = item.uri.range(of: #"BV[0-9A-Za-z]{10}"#, options: .regularExpression) {
-            onOpenVideo(String(item.uri[range]))
-        } else if let url = URL(string: item.uri), url.scheme?.hasPrefix("http") == true {
-            NSWorkspace.shared.open(url)
-        }
     }
 }

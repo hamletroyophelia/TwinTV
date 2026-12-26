@@ -5,10 +5,12 @@ struct PlayQueueView: View {
     let onSelect: (VideoCardItem) -> Void
     let onClose: () -> Void
     @State private var store = PlayQueueStore.shared
+    @State private var confirmClear = false
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: TwinSpacing.sPlus) {
+                QueueLoadingStatus(store: store)
                 if store.items.isEmpty {
                     TwinEmptyState(
                         systemImage: "list.bullet.rectangle.portrait",
@@ -30,6 +32,7 @@ struct PlayQueueView: View {
         }
         .safeAreaInset(edge: .top, spacing: 0) { header }
         .background(TwinTheme.background.ignoresSafeArea())
+        .queueClearConfirmation($confirmClear, store: store)
     }
 
     private var header: some View {
@@ -41,19 +44,19 @@ struct PlayQueueView: View {
                     .font(TwinFont.meta).foregroundStyle(.secondary)
             }
             Spacer()
-            if let first = store.items.first {
+            if !store.items.isEmpty {
                 Button {
-                    let target = store.items.first(where: { $0.id == store.currentID }) ?? first
-                    play(target)
+                    if let target = store.firstPlayable { play(target) }
                 } label: {
-                    Label("播放清单", systemImage: "play.fill").font(TwinFont.subTab)
+                    Label("开始播放", systemImage: "play.fill").font(TwinFont.subTab)
                         .padding(.horizontal, TwinSpacing.m).frame(height: 32).contentShape(Capsule())
                 }
                 .buttonStyle(.twinPress)
                 .twinGlass(in: Capsule(), interactive: true)
+                .disabled(store.firstPlayable == nil)
 
                 Button {
-                    store.clear()
+                    confirmClear = true
                 } label: {
                     Label("清空", systemImage: "trash").font(TwinFont.subTab)
                         .padding(.horizontal, TwinSpacing.m).frame(height: 32).contentShape(Capsule())
@@ -75,7 +78,7 @@ struct PlayQueueView: View {
                 .font(.system(size: TwinFont.Size.small, weight: .semibold, design: .monospaced))
                 .foregroundStyle(isCurrent ? TwinTheme.text(for: accent) : TwinTheme.fontGrey)
                 .frame(width: 24, alignment: .trailing)
-            RemoteImage(url: item.cover, width: 160)
+            RemoteImage(url: store.isEnabled(item) ? item.cover : nil, width: 160)
                 .frame(width: 128, height: 72)
                 .background(TwinTheme.fillStrong)
                 .clipShape(RoundedRectangle(cornerRadius: TwinRadius.control, style: .continuous))
@@ -96,8 +99,10 @@ struct PlayQueueView: View {
                     if !item.durationText.isEmpty {
                         Text(item.durationText).font(TwinFont.meta).foregroundStyle(TwinTheme.fontGrey)
                     }
-                    if isCurrent {
-                        Text("正在播放")
+                    if !store.isEnabled(item) {
+                        Text("平台已关闭").font(TwinFont.small).foregroundStyle(.secondary)
+                    } else if isCurrent {
+                        Text("播放位置")
                             .font(.system(size: TwinFont.Size.tiny, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 6).frame(height: 18)
@@ -107,7 +112,7 @@ struct PlayQueueView: View {
             }
             Spacer(minLength: TwinSpacing.s)
             HStack(spacing: 6) {
-                TwinIconButton(systemImage: "play.fill", help: "播放") { play(item) }
+                TwinIconButton(systemImage: "play.fill", help: "播放") { play(item) }.disabled(!store.isEnabled(item))
                 if index > 0 {
                     TwinIconButton(systemImage: "chevron.up", help: "上移") { store.moveUp(id: item.id) }
                 }
@@ -124,6 +129,7 @@ struct PlayQueueView: View {
     }
 
     private func play(_ item: PlayQueueItem) {
+        guard store.isEnabled(item) else { return }
         store.markPlaying(kind: item.kind)
         onSelect(item.cardItem)
     }
@@ -134,6 +140,7 @@ struct PlayQueuePanel: View {
     let currentItem: PlayQueueItem?
     let onOpenCard: (VideoCardItem) -> Void
     @State private var store = PlayQueueStore.shared
+    @State private var confirmClear = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -153,7 +160,8 @@ struct PlayQueuePanel: View {
                     .buttonStyle(.twinPress)
                 }
                 if !store.items.isEmpty {
-                    Button("清空") { store.clear() }
+                    Button("清空") { confirmClear = true }
+                        .queueClearConfirmation($confirmClear, store: store)
                         .buttonStyle(.plain)
                         .font(TwinFont.caption)
                         .foregroundStyle(TwinTheme.fontGrey)
@@ -162,6 +170,7 @@ struct PlayQueuePanel: View {
             .padding(.horizontal, TwinSpacing.m)
             .padding(.vertical, TwinSpacing.s)
 
+            QueueLoadingStatus(store: store)
             if store.items.isEmpty {
                 TwinEmptyState(
                     systemImage: "list.bullet.rectangle.portrait",
@@ -191,7 +200,7 @@ struct PlayQueuePanel: View {
                 onOpenCard(item.cardItem)
             } label: {
                 HStack(spacing: TwinSpacing.s) {
-                    RemoteImage(url: item.cover, width: 120)
+                    RemoteImage(url: store.isEnabled(item) ? item.cover : nil, width: 120)
                         .frame(width: 76, height: 44)
                         .background(TwinTheme.fillStrong)
                         .clipShape(RoundedRectangle(cornerRadius: TwinRadius.small, style: .continuous))
@@ -215,6 +224,8 @@ struct PlayQueuePanel: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .disabled(!store.isEnabled(item))
+            .help(store.isEnabled(item) ? "播放" : "平台已关闭")
 
             VStack(spacing: 2) {
                 if index > 0 {
@@ -223,6 +234,7 @@ struct PlayQueuePanel: View {
                             .frame(width: 18, height: 14)
                     }
                     .buttonStyle(.plain)
+                    .twinIconLabel("上移")
                     .foregroundStyle(TwinTheme.fontGrey)
                 }
                 if index + 1 < total {
@@ -231,6 +243,7 @@ struct PlayQueuePanel: View {
                             .frame(width: 18, height: 14)
                     }
                     .buttonStyle(.plain)
+                    .twinIconLabel("下移")
                     .foregroundStyle(TwinTheme.fontGrey)
                 }
             }
@@ -244,5 +257,45 @@ struct PlayQueuePanel: View {
         }
         .padding(TwinSpacing.s)
         .background(isCurrent ? accent.opacity(0.12) : TwinTheme.fill, in: RoundedRectangle(cornerRadius: TwinRadius.control, style: .continuous))
+    }
+}
+
+
+private struct QueueLoadingStatus: View {
+    let store: PlayQueueStore
+
+    var body: some View {
+        if let error = store.saveError {
+            HStack {
+                Text(error).font(TwinFont.small)
+                Button("重试保存") { store.retrySave() }
+            }.padding(TwinSpacing.s)
+        }
+        if store.filling || store.pageError != nil {
+            HStack(spacing: TwinSpacing.s) {
+                if store.filling {
+                    ProgressView().controlSize(.small)
+                    Text("正在加载后续视频…").font(TwinFont.small)
+                } else if let error = store.pageError {
+                    Text(error).font(TwinFont.small).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if store.canRetryPage { Button("重试") { store.retryPage() } }
+                Button(store.filling ? "停止" : "关闭") { store.stopFilling() }
+            }
+            .controlSize(.small)
+            .padding(TwinSpacing.s)
+            .twinSurface(radius: TwinRadius.control)
+            .padding(.horizontal, TwinSpacing.s)
+        }
+    }
+}
+
+extension View {
+    func queueClearConfirmation(_ presented: Binding<Bool>, store: PlayQueueStore) -> some View {
+        confirmationDialog("清空播放清单？", isPresented: presented) {
+            Button("清空全部 \(store.items.count) 项", role: .destructive) { store.clear() }
+            Button("取消", role: .cancel) {}
+        } message: { Text("将移除两个平台的全部待播视频和音乐，保留已下载的文件。") }
     }
 }

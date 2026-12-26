@@ -146,72 +146,13 @@ struct SpaceProfileAndPlaylistTests {
         #expect(seriesPage.hasNext == false)
     }
 
-    @Test("YouTubeAPI.parseChannelInfo 优先提取最高清横幅图与 channelMetadataRenderer 完整简介")
-    func parseYouTubeChannelBannerAndFullBio() {
-        let json: [String: Any] = [
-            "header": [
-                "pageHeaderViewModel": [
-                    "title": ["dynamicTextViewModel": ["text": ["content": "Marques Brownlee"]]],
-                    "banner": [
-                        "imageBannerViewModel": [
-                            "image": [
-                                "sources": [
-                                    ["url": "https://yt3.googleusercontent.com/banner=w1060", "width": 1060, "height": 175],
-                                    ["url": "https://yt3.googleusercontent.com/banner=w2560", "width": 2560, "height": 424],
-                                    ["url": "https://yt3.googleusercontent.com/banner=w1707", "width": 1707, "height": 283],
-                                ]
-                            ]
-                        ]
-                    ],
-                    "image": [
-                        "decoratedAvatarViewModel": [
-                            "avatar": [
-                                "avatarViewModel": [
-                                    "image": [
-                                        "sources": [
-                                            ["url": "https://yt3.ggpht.com/avatar=s88", "width": 88, "height": 88],
-                                            ["url": "https://yt3.ggpht.com/avatar=s176", "width": 176, "height": 176],
-                                        ]
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ],
-                    "description": [
-                        "descriptionPreviewViewModel": [
-                            "description": ["content": "MKBHD: Quality Tech Videos..."]
-                        ]
-                    ],
-                    "metadata": [
-                        "contentMetadataViewModel": [
-                            "metadataRows": [
-                                ["metadataParts": [["text": ["content": "@mkbhd"]]]],
-                                [
-                                    "metadataParts": [
-                                        ["text": ["content": "2000万位订阅者"]],
-                                        ["text": ["content": "1700 个视频"]],
-                                    ]
-                                ],
-                            ]
-                        ]
-                    ],
-                ]
-            ],
-            "metadata": [
-                "channelMetadataRenderer": [
-                    "title": "Marques Brownlee",
-                    "description": "MKBHD: Quality Tech Videos | YouTuber | Geek\n\nbusiness@MKBHD.com\n\nNYC",
-                ]
-            ],
-            "subscribeButtonViewModel": ["isSubscribed": false],
-        ]
-        let info = YouTubeAPI.parseChannelInfo(json, channelID: "UCBJycsmduvYEL83R_U4JriQ")
-        #expect(info.name == "Marques Brownlee")
-        #expect(info.banner == "https://yt3.googleusercontent.com/banner=w2560")
-        #expect(info.avatar == "https://yt3.ggpht.com/avatar=s176")
-        #expect(info.handle == "@mkbhd")
-        #expect(info.subscribers == "2000万位订阅者")
-        #expect(info.videoCount == "1700 个视频")
-        #expect(info.description == "MKBHD: Quality Tech Videos | YouTuber | Geek\n\nbusiness@MKBHD.com\n\nNYC")
+    @Test("YouTube Data API 频道资料优先使用最高清横幅与完整简介")
+    func parseYouTubeChannelBannerAndFullBio() throws {
+        let data = Data(#"{"items":[{"id":"UCBJycsmduvYEL83R_U4JriQ","snippet":{"title":"Demo","customUrl":"@demo","description":"First\nSecond","thumbnails":{"default":{"url":"https://example.org/s"},"high":{"url":"https://example.org/h"}}},"brandingSettings":{"image":{"bannerExternalUrl":"https://example.org/banner"}},"statistics":{"videoCount":"77","subscriberCount":"123"}}]}"#.utf8)
+        let page = try YouTubeDataClient.decode(data, status: 200)
+        let info = try #require(page.items.first?.channel)
+        #expect(info.name == "Demo" && info.description == "First\nSecond")
+        #expect(info.avatar == "https://example.org/h" && info.banner == "https://example.org/banner")
+        #expect(info.handle == "@demo" && info.videoCount == "77" && info.subscribers == "123")
     }
 }

@@ -25,6 +25,8 @@ struct PlayerControlsView: View {
     @State private var thumbVersion = 0
     @State private var lastThumb: CGImage?
     @State private var hoveringDock = false
+    @AppStorage(PlayerPreferences.seekStepKey) private var rawSeekStep = 10.0
+    private var seekStep: Double { PlayerPreferences.validSeekStep(rawSeekStep) }
 
     var body: some View { content.chromeScaled(chromeScale) }
 
@@ -178,9 +180,9 @@ struct PlayerControlsView: View {
                 TwinIconButton.onMedia(systemImage: "arrow.clockwise", help: "刷新到最新直播画面", action: onGoLive)
             }
             if showSkip && onGoLive == nil {
-            TwinIconButton.onMedia(systemImage: "gobackward.10", help: "后退 10 秒") {
-                model.skip(-PlayerPreferences.seekStep)
-            }
+                TwinIconButton.onMedia(systemImage: "gobackward.\(Int(seekStep))", help: "后退 \(Int(seekStep)) 秒") {
+                    model.skip(-seekStep)
+                }
             }
             TwinIconButton.onMedia(
                 systemImage: model.isPlaying ? "pause.fill" : "play.fill",
@@ -190,9 +192,9 @@ struct PlayerControlsView: View {
                 model.togglePlayback()
             }
             if showSkip && onGoLive == nil {
-            TwinIconButton.onMedia(systemImage: "goforward.10", help: "前进 10 秒") {
-                model.skip(PlayerPreferences.seekStep)
-            }
+                TwinIconButton.onMedia(systemImage: "goforward.\(Int(seekStep))", help: "前进 \(Int(seekStep)) 秒") {
+                    model.skip(seekStep)
+                }
             }
 
             if model.hasSubtitles {

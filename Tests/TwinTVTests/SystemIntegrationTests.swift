@@ -83,6 +83,22 @@ struct SystemIntegrationTests {
         #expect(endCount == 3)
     }
 
+    @Test("睡眠定时器只暂停当前视频，不销毁播放器或下一首操作")
+    func sleepTimerKeepsCurrentSession() {
+        let center = PlaybackCenter()
+        let owner = NSObject()
+        var pauses = 0
+        var stops = 0
+        center.claim(owner: owner, pause: { pauses += 1 }) { stops += 1 }
+        center.pauseActive()
+        #expect(pauses == 1 && stops == 0)
+        #expect(center.isOwner(owner) && center.hasActivePlayer)
+        center.stopAll()
+        #expect(stops == 1 && !center.hasActivePlayer)
+        center.pauseActive()
+        #expect(pauses == 1)
+    }
+
     @Test("NowPlaying 支持自定义播放器控制回调且 clear 不误清其他播放者")
     func nowPlayingSupportsCustomController() {
         let ownerA = NSObject()
@@ -91,6 +107,7 @@ struct SystemIntegrationTests {
         var paused = false
         var toggled = false
         var seekedTo: Double = -1
+        var nextCalls = 0
 
         NowPlaying.update(
             owner: ownerA,
@@ -102,7 +119,7 @@ struct SystemIntegrationTests {
             play: { played = true },
             pause: { paused = true },
             togglePlayPause: { toggled = true },
-            seek: { seekedTo = $0 }
+            seek: { seekedTo = $0 }, next: { nextCalls += 1 }
         )
 
         #expect(NowPlaying.current?.owner == ObjectIdentifier(ownerA))
@@ -110,7 +127,8 @@ struct SystemIntegrationTests {
         NowPlaying.current?.pause()
         NowPlaying.current?.togglePlayPause()
         NowPlaying.current?.seek(42)
-        #expect(played && paused && toggled && seekedTo == 42)
+        NowPlaying.current?.next?()
+        #expect(played && paused && toggled && seekedTo == 42 && nextCalls == 1)
 
         // 其他 owner 调用 clear 不会清掉当前 ownerA。
         NowPlaying.clear(owner: ownerB)
@@ -118,6 +136,31 @@ struct SystemIntegrationTests {
 
         NowPlaying.clear(owner: ownerA)
         #expect(NowPlaying.current == nil)
+        NowPlaying.current?.next?()
+        #expect(nextCalls == 1)
+    }
+
+    @Test("启动前过滤已经停用的平台，不能让旧的启动页先访问网络")
+    func preventDisabledLaunchPage() {
+        for item in MainView.Section.allCases {
+            #expect(item.enabledDestination(bilibili: true, youtube: true) == item)
+            #expect(item.enabledDestination(bilibili: true, youtube: false) == (item.isYouTube ? .home : item))
+            #expect(item.enabledDestination(bilibili: false, youtube: true) == (item.isYouTube || item.isMusic ? item : .ytHome))
+            #expect(!item.isEnabled(bilibili: false, youtube: false))
+        }
+    }
+
+    @Test("冷启动链接只等待对应平台的凭据恢复")
+    func waitForLinkOwner() throws {
+        let yt = try #require(URL(string: "twintv://youtube/0ZozwjqRTt4?t=48"))
+        let bili = try #require(URL(string: "twintv://video/BV1xx411c7mD?p=2"))
+        #expect(MainView.readyLink(yt, waitingFor: [.bilibili, .youtube]) == nil)
+        #expect(MainView.readyLink(yt, waitingFor: [.bilibili]) == yt)
+        #expect(MainView.readyLink(bili, waitingFor: [.bilibili]) == nil)
+        #expect(MainView.readyLink(bili, waitingFor: [.youtube]) == bili)
+        #expect(MainView.readyLink(yt, waitingFor: []) == yt)
+        #expect(MainView.readyLink(nil, waitingFor: []) == nil)
+        #expect(MainView.readyLink(URL(string: "twintv://other"), waitingFor: []) == nil)
     }
 
     @Test("MainView.resolveNavigation 正确解析全部前往菜单项并尊重平台开关")

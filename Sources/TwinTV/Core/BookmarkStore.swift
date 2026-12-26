@@ -24,7 +24,7 @@ final class BookmarkStore {
     convenience init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let dir = base.appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.wiliwili.mac", isDirectory: true)
+        let dir = base.appendingPathComponent(ResourcePaths.storageIdentifier, isDirectory: true)
         self.init(storageURL: dir.appendingPathComponent("bookmarks.json"))
     }
 
@@ -65,6 +65,21 @@ final class BookmarkStore {
     func clear(for videoKey: String) {
         all.removeAll { $0.videoKey == videoKey }
         save()
+    }
+
+    func flush() { io.sync {} }
+
+    static func videoKey(bvid: String, page: VideoPage?) -> String {
+        // Keep legacy single-part bookmarks and distinguish all subsequent parts by stable cid.
+        guard let page, page.page > 1 else { return "bv:\(bvid)" }
+        return "bv:\(bvid):\(page.cid)"
+    }
+
+    @discardableResult
+    func mark(key: String, title: String, time: Double, note: String = "") -> String {
+        guard time.isFinite, time >= 0, time < Double(Int.max) else { return "播放位置还未就绪" }
+        let bookmark = add(videoKey: key, title: title, timeSeconds: time, note: note)
+        return "已记录书签 \(TwinFormat.sec2Time(Int(bookmark.timeSeconds)))"
     }
 
     private func save() {

@@ -68,7 +68,13 @@ struct RichDescription: View {
     // MARK: 点击
 
     private func handle(_ url: URL) -> OpenURLAction.Result {
-        guard url.scheme == "twintv" else { return .systemAction }
+        guard url.scheme == "twintv" else {
+            if let match = LinkRouter.parse(url) {
+                openCard(match.cardItem)
+                return .handled
+            }
+            return ["http", "https"].contains(url.scheme?.lowercased() ?? "") ? .systemAction : .discarded
+        }
         let q = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
         let value = q.first?.value ?? ""
         switch url.host {
@@ -172,14 +178,14 @@ struct RichDescription: View {
 
     private static func videoLink(fromURL raw: String) -> VideoLink? {
         guard let url = URL(string: raw), let host = url.host?.lowercased() else { return nil }
-        if host.hasSuffix("bilibili.com") || host == "b23.tv" {
+        if host == "bilibili.com" || host.hasSuffix(".bilibili.com") {
             if let range = raw.range(of: #"BV1[0-9A-Za-z]{9}"#, options: .regularExpression) {
                 let id = String(raw[range])
                 return VideoLink(id: id, isYouTube: false, label: id)
             }
             return nil
         }
-        if host.hasSuffix("youtube.com") || host == "youtu.be" {
+        if host == "youtube.com" || host.hasSuffix(".youtube.com") || host == "youtu.be" {
             let id: String?
             if host == "youtu.be" {
                 id = url.pathComponents.dropFirst().first

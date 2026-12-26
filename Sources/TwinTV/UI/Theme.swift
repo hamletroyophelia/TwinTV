@@ -347,26 +347,13 @@ struct TwinIcon: View {
     private static func read(_ name: String) -> NSImage? {
         let candidates = [
             Bundle.main.resourceURL?.appendingPathComponent("svg/\(name).svg"),
-            ResourcePaths.repoResources?.appendingPathComponent("svg/\(name).svg"),
+            ResourcePaths.development?.appendingPathComponent("wiliwili/svg/\(name).svg"),
         ]
         for case let url? in candidates {
             if let image = NSImage(contentsOf: url) { return image }
         }
         return nil
     }
-}
-
-/// 开发时（`swift run`）资源不在 App 包里，回退到仓库中的 Support/wiliwili。
-enum ResourcePaths {
-    static let repoResources: URL? = {
-        let url = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()  // UI
-            .deletingLastPathComponent()  // TwinTV
-            .deletingLastPathComponent()  // Sources
-            .deletingLastPathComponent()  // TwinTV 包
-            .appendingPathComponent("Support/wiliwili")
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
-    }()
 }
 
 /// 界面图标 → 系统符号（SF Symbols）。

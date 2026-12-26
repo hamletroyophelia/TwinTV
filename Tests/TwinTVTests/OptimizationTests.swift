@@ -100,25 +100,21 @@ import Testing
 
 @Suite(.serialized) struct FeedFilterCacheTests {
     @Test func 过滤规则按设置缓存并在修改后失效() {
-        let d = UserDefaults.standard
-        let oldKeywords = d.string(forKey: FeedFilter.keywordsKey)
-        let oldUps = d.string(forKey: FeedFilter.blockedUpsKey)
-        defer {
-            if let oldKeywords { d.set(oldKeywords, forKey: FeedFilter.keywordsKey) } else { d.removeObject(forKey: FeedFilter.keywordsKey) }
-            if let oldUps { d.set(oldUps, forKey: FeedFilter.blockedUpsKey) } else { d.removeObject(forKey: FeedFilter.blockedUpsKey) }
-        }
+        let name = "FeedFilterTests." + UUID().uuidString
+        let d = UserDefaults(suiteName: name)!
+        defer { d.removePersistentDomain(forName: name) }
 
         d.set("/第\\d+集/\n推广", forKey: FeedFilter.keywordsKey)
         d.set("某UP", forKey: FeedFilter.blockedUpsKey)
-        let first = FeedFilter.Rules.current()
-        let second = FeedFilter.Rules.current()
+        let first = FeedFilter.Rules.current(defaults: d)
+        let second = FeedFilter.Rules.current(defaults: d)
         #expect(first.keywords == ["推广"])
         #expect(first.regexes.count == 1)
         #expect(first.regexes.first === second.regexes.first)
         #expect(first.blockedUps == ["某UP"])
 
         d.set("/[a-z]+/", forKey: FeedFilter.keywordsKey)
-        let updated = FeedFilter.Rules.current()
+        let updated = FeedFilter.Rules.current(defaults: d)
         #expect(updated.keywords.isEmpty)
         #expect(updated.regexes.first?.pattern == "[a-z]+")
         #expect(updated.regexes.first !== first.regexes.first)
@@ -172,5 +168,131 @@ struct SeasonInitialEpisodeTests {
         coordinator.wireDanmakuActions(on: fsOverlay)
         #expect(fsOverlay.onNotice != nil)
         #expect(fsOverlay.onLike != nil)
+    }
+}
+
+struct UIAndMetadataPerformanceTests {
+    @Test func FluidAmbientBackground在后台不可见或减弱动态时自动暂停() {
+        #expect(FluidAmbientBackground.shouldAnimate(
+            isPlaying: true, reduceMotion: false, environmentActive: true, appActive: true, isVisible: true))
+        #expect(!FluidAmbientBackground.shouldAnimate(
+            isPlaying: false, reduceMotion: false, environmentActive: true, appActive: true, isVisible: true))
+        #expect(!FluidAmbientBackground.shouldAnimate(
+            isPlaying: true, reduceMotion: true, environmentActive: true, appActive: true, isVisible: true))
+        #expect(!FluidAmbientBackground.shouldAnimate(
+            isPlaying: true, reduceMotion: false, environmentActive: false, appActive: true, isVisible: true))
+        #expect(!FluidAmbientBackground.shouldAnimate(
+            isPlaying: true, reduceMotion: false, environmentActive: true, appActive: false, isVisible: true))
+        #expect(!FluidAmbientBackground.shouldAnimate(
+            isPlaying: true, reduceMotion: false, environmentActive: true, appActive: true, isVisible: false))
+    }
+
+    @MainActor
+    @Test func FeedPresenter预缓存无广告列表并单调推进预加载游标() async throws {
+        let cards = (0..<24).map { idx in
+            VideoCardItem(
+                id: "card-\(idx)",
+                cover: nil,
+                title: "Video \(idx)",
+                author: "UP \(idx)",
+                viewCount: "1万",
+                danmakuCount: "100",
+                rightBottomBadge: "05:00",
+                reason: "",
+                promotionMark: nil,
+                target: .video(bvid: "BV1000000\(idx)"),
+                isAd: idx % 5 == 0
+            )
+        }
+        let presenter = FeedPresenter(unfiltered: true) { page, _ in
+            page == 1 ? .init(items: cards, noMore: true) : .init(items: [], noMore: true)
+        }
+        presenter.requestData()
+        for _ in 0..<40 where presenter.state != .loaded {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(presenter.items.count == 24)
+        #expect(presenter.nonAdItems.count == cards.filter { !$0.isAd }.count)
+        #expect(presenter.lastPrefetchedEndIndex == 16)
+
+        // 连续对前几张卡片触发预加载不会回退游标，滚到第 10 张才扩展到 23。
+        presenter.prefetchUpcomingCovers(after: cards[2])
+        #expect(presenter.lastPrefetchedEndIndex == 16)
+        presenter.prefetchUpcomingCovers(after: cards[10])
+        #expect(presenter.lastPrefetchedEndIndex == 23)
+
+        presenter.remove { $0.id == "card-1" }
+        #expect(presenter.items.count == 23)
+        #expect(presenter.nonAdItems.count == cards.filter { !$0.isAd }.count - 1)
+    }
+
+    @Test func BiliFeedRanker预计算上下文重排与单条打分完全一致() {
+        let now: TimeInterval = 1_750_000_000
+        var profile = InterestProfile()
+        profile.total = 15
+        profile.tags = [.init(name: "Swift", count: 8, score: 12), .init(name: "性能", count: 5, score: 7)]
+        profile.categories = [.init(name: "科技", count: 6, score: 9)]
+        profile.authors = [.init(name: "常看UP", count: 10, score: 14)]
+        profile.creatorAffinities = [
+            InterestProfile.CreatorAffinity(
+                name: "核心UP", authorID: "1", watchCount: 5, score: 20,
+                avgCompletion: 0.85, totalWatchSeconds: 1800, lastWatched: now - 3600, activeDays: 3),
+            InterestProfile.CreatorAffinity(
+                name: "低完播UP", authorID: "2", watchCount: 4, score: 5,
+                avgCompletion: 0.10, totalWatchSeconds: 40, lastWatched: now - 7200, activeDays: 2),
+        ]
+        profile.averageWatchSeconds = 600
+        let config = BiliFeedRanker.Config(smartRank: true, antiClickbait: true, durationPreference: .any)
+        let items: [VideoCardItem] = [
+            VideoCardItem(
+                id: "v0", cover: nil, title: "震惊！千万别错过", author: "低完播UP",
+                viewCount: "", danmakuCount: "", rightBottomBadge: "", reason: "", promotionMark: nil,
+                target: .video(bvid: "BV1"), durationSeconds: 20, authorName: "低完播UP", pubdate: Int(now - 86_400)),
+            VideoCardItem(
+                id: "v1", cover: nil, title: "Swift 性能优化实战", author: "核心UP",
+                viewCount: "", danmakuCount: "", rightBottomBadge: "", reason: "高赞", promotionMark: nil,
+                target: .video(bvid: "BV2"), durationSeconds: 700, authorName: "核心UP",
+                viewCountRaw: 50_000, danmakuCountRaw: 500, pubdate: Int(now - 86_400),
+                likeCount: 4000, coinCount: 1000, favoriteCount: 1500),
+            VideoCardItem(
+                id: "v2", cover: nil, title: "普通科技视频", author: "常看UP",
+                viewCount: "", danmakuCount: "", rightBottomBadge: "", reason: "", promotionMark: nil,
+                target: .video(bvid: "BV3"), durationSeconds: 500, authorName: "常看UP", pubdate: Int(now - 400_000)),
+        ]
+        let reranked = BiliFeedRanker.rerank(items, profile: profile, config: config, boostedAuthors: ["核心UP"], now: now)
+        let manual = items.enumerated()
+            .map { ($0.element, BiliFeedRanker.score($0.element, originalIndex: $0.offset, totalCount: items.count, profile: profile, config: config, boostedAuthors: ["核心UP"], now: now)) }
+            .sorted { $0.1 > $1.1 }
+            .map(\.0)
+        #expect(reranked.map(\.id) == manual.map(\.id))
+        #expect(reranked.first?.id == "v1")
+    }
+
+    @Test func YouTubeAPI频道元数据缓存命中与失效() async throws {
+        await YouTubeAPI.invalidateChannelInfoCache()
+        let scope = await MainActor.run {
+            let acct = YouTubeAccount.shared
+            return "\(acct.isLoggedIn ? "auth" : "anon")-\(acct.sessionVersion)"
+        }
+        let sample = YouTubeChannelInfo(
+            id: "UC_TEST_CACHE_01",
+            name: "Cached Creator",
+            avatar: "https://example.invalid/a.jpg",
+            banner: "https://example.invalid/b.jpg",
+            handle: "@cached",
+            subscribers: "10万订阅",
+            videoCount: "42个视频",
+            description: "bio",
+            isSubscribed: true
+        )
+        let key = YouTubeAPI.channelInfoCacheKey(channelID: sample.id, scope: scope)
+        let encoded = try JSONEncoder().encode(sample)
+        await YouTubeAPI.channelInfoCache.set(key, data: encoded, ttl: 60)
+
+        let hit = try await YouTubeAPI.channelInfo(sample.id)
+        #expect(hit == sample)
+
+        await YouTubeAPI.invalidateChannelInfoCache(channelID: sample.id)
+        #expect(await YouTubeAPI.channelInfoCache.get(key) == nil)
     }
 }

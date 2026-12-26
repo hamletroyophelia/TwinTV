@@ -2,8 +2,13 @@ import AppKit
 import CoreGraphics
 import SwiftUI
 
+extension EnvironmentValues {
+    /// 控制所在页面内的流体氛围背景是否允许推进动画（非当前标签页或被全屏浮层遮挡时自动暂停，避免后台空耗 GPU）。
+    @Entry var twinAmbientActive: Bool = true
+}
+
 /// 动态流体氛围背景（灵感来自 Apple Music 专辑封面 MeshGradient 与 FluidGradient）。
-/// 使用 macOS 15 原生 3×3 `MeshGradient` 随播放状态缓慢流动；暂停或开启“减弱动态效果”时优雅静止。
+/// 使用 macOS 15 原生 3×3 `MeshGradient` 随播放状态缓慢流动；暂停、不可见、应用退至后台或开启“减弱动态效果”时优雅静止。
 struct FluidAmbientBackground: View {
     private let explicitColors: [Color]?
     private let coverURL: URL?
@@ -11,7 +16,10 @@ struct FluidAmbientBackground: View {
     private let isPlaying: Bool
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.twinAmbientActive) private var environmentActive
     @State private var extractedPalette: [AmbientRGB]?
+    @State private var appActive = NSApp?.isActive ?? true
+    @State private var isVisible = false
 
     init(
         colors: [Color]? = nil,
@@ -25,6 +33,17 @@ struct FluidAmbientBackground: View {
         self.isPlaying = isPlaying
     }
 
+    /// 决定是否驱动 24fps 网格动画：任一暂停或不可见条件生效时即停止计时，零空闲 GPU 开销。
+    nonisolated static func shouldAnimate(
+        isPlaying: Bool,
+        reduceMotion: Bool,
+        environmentActive: Bool,
+        appActive: Bool,
+        isVisible: Bool
+    ) -> Bool {
+        isPlaying && !reduceMotion && environmentActive && appActive && isVisible
+    }
+
     private var meshColors: [Color] {
         if let explicitColors, !explicitColors.isEmpty {
             return Self.expandExplicitColors(explicitColors)
@@ -36,30 +55,33 @@ struct FluidAmbientBackground: View {
     }
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !isPlaying || reduceMotion)) { context in
-            let t = reduceMotion ? 0.0 : context.date.timeIntervalSinceReferenceDate
-            MeshGradient(
-                width: 3,
-                height: 3,
-                points: Self.animatedPoints(at: t),
-                colors: meshColors,
-                smoothsColors: true
-            )
-            .overlay {
-                // 柔和压暗渐变，确保前景白色歌词与浮动控件在任何亮色封面下都具备清晰对比度。
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity(0.22),
-                        Color.black.opacity(0.14),
-                        Color.black.opacity(0.36),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
+        let colors = meshColors
+        let animating = Self.shouldAnimate(
+            isPlaying: isPlaying,
+            reduceMotion: reduceMotion,
+            environmentActive: environmentActive,
+            appActive: appActive,
+            isVisible: isVisible
+        )
+        Group {
+            if animating {
+                TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: false)) { context in
+                    meshLayer(at: context.date.timeIntervalSinceReferenceDate, colors: colors)
+                }
+            } else {
+                meshLayer(at: 0.0, colors: colors)
             }
         }
         .ignoresSafeArea()
         .allowsHitTesting(false)
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            appActive = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            appActive = false
+        }
         .task(id: coverURL) {
             guard explicitColors == nil || explicitColors?.isEmpty == true else { return }
             guard let coverURL else {
@@ -89,6 +111,28 @@ struct FluidAmbientBackground: View {
 
             await CoverPaletteCache.shared.store(palette, for: coverURL)
             withAnimation(TwinMotion.page) { extractedPalette = palette }
+        }
+    }
+
+    private func meshLayer(at t: TimeInterval, colors: [Color]) -> some View {
+        MeshGradient(
+            width: 3,
+            height: 3,
+            points: Self.animatedPoints(at: t),
+            colors: colors,
+            smoothsColors: true
+        )
+        .overlay {
+            // 柔和压暗渐变，确保前景白色歌词与浮动控件在任何亮色封面下都具备清晰对比度。
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(0.22),
+                    Color.black.opacity(0.14),
+                    Color.black.opacity(0.36),
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
         }
     }
 

@@ -37,9 +37,12 @@ import Testing
         #expect(presenter.state == .loaded)
     }
 
-    @Test func FeedPresenter_cancel取消在途请求且不置错误态() async {
+    @Test func FeedPresenter_cancel取消在途请求且再次进入能恢复() async {
         let cancelled = Mutex(false)
-        let presenter = FeedPresenter(unfiltered: true) { _, _ in
+        let requests = Mutex<[Int]>([])
+        let presenter = FeedPresenter(unfiltered: true) { page, _ in
+            requests.withLock { $0.append(page) }
+            if cancelled.withLock({ $0 }) { return FeedPresenter.FeedPage(items: [], noMore: true) }
             do {
                 try await Task.sleep(for: .seconds(5))
             } catch is CancellationError {
@@ -55,7 +58,13 @@ import Testing
             try? await Task.sleep(for: .milliseconds(15))
         }
         #expect(cancelled.withLock { $0 })
-        #expect(presenter.state == .loading)
+        #expect(!presenter.requesting && !presenter.isRefreshing)
+        // A cancelled first page must become eligible for loadIfNeeded when its view returns.
+        #expect(presenter.state == .idle)
+        presenter.loadIfNeeded()
+        for _ in 0..<30 where presenter.requesting { try? await Task.sleep(for: .milliseconds(15)) }
+        #expect(requests.withLock { $0 } == [1, 1])
+        #expect(presenter.state == .loaded && presenter.reachedEnd)
     }
 
     @Test func PlayerModel_stop取消全部在途后台任务() async {

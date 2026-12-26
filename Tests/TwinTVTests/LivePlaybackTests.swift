@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Network
 import Synchronization
@@ -121,5 +122,59 @@ private final class ConnectionReader: @unchecked Sendable {
             if let data { box.append(data) }
             if complete || error != nil { box.finish() } else { pull() }
         }
+    }
+}
+
+@MainActor @Suite struct LiveRoomStateTests {
+    private func settled(_ model: LivePlayerModel) async throws {
+        for _ in 0..<160 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(!model.loading)
+    }
+
+    @Test func unavailableStreamAndEndedRoomDoNotStartChat() async throws {
+        for (status, message) in [(0, "开播"), (1, "HLS")] {
+            let model = LivePlayerModel(roomID: 42) { _, _ in
+                try JSONDecoder().decode(LivePlayInfo.self, from: Data(#"{"live_status":\#(status)}"#.utf8))
+            }
+            model.load()
+            try await settled(model)
+            #expect(model.status.contains(message))
+            #expect(model.player.currentItem == nil && !PlaybackCenter.shared.isOwner(model))
+            model.close()
+        }
+    }
+
+    @Test func failedRefreshRetiresPreviousItem() async throws {
+        let model = LivePlayerModel(roomID: 42) { _, _ in throw URLError(.timedOut) }
+        model.player.replaceCurrentItem(with: AVPlayerItem(asset: AVMutableComposition()))
+        model.load(qn: 64)
+        try await settled(model)
+        #expect(model.player.currentItem == nil)
+        #expect(model.player.rate == 0)
+        #expect(!PlaybackCenter.shared.isOwner(model))
+        #expect(model.status.contains("超时"))
+    }
+
+    @Test func lateFailureCannotOverwriteNewRoomAndRetryIsAvailable() async throws {
+        let model = LivePlayerModel(roomID: 42) { _, quality in
+            if quality == 64 {
+                try? await Task.sleep(for: .seconds(3))
+                throw URLError(.timedOut)
+            }
+            if quality == 80 { throw URLError(.notConnectedToInternet) }
+            return try JSONDecoder().decode(LivePlayInfo.self, from: Data(#"{"live_status":0}"#.utf8))
+        }
+        model.load(qn: 64)
+        await Task.yield()
+        model.load(qn: 80)
+        try await settled(model)
+        #expect(model.status.contains("无网络连接"))
+        model.retry()
+        try await settled(model)
+        #expect(model.status.contains("还没有开播"))
+        model.load(qn: 64)
+        model.close()
+        await Task.yield()
+        #expect(!model.loading && !model.status.contains("超时"))
     }
 }

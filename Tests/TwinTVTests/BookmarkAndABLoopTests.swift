@@ -4,6 +4,27 @@ import Testing
 
 @Suite("时间点书签与 A-B 片段循环")
 struct BookmarkAndABLoopTests {
+    @Test @MainActor func bookmarksKeepFirstPartCompatibilityAndSeparateOtherParts() throws {
+        let name = "BV1234567890"
+        var page = try JSONDecoder().decode(VideoPage.self, from: Data(#"{"cid":101,"page":1}"#.utf8))
+        let first = BookmarkStore.videoKey(bvid: name, page: page)
+        #expect(first == "bv:\(name)" && first == BookmarkStore.videoKey(bvid: name, page: nil))
+        page.page = 2
+        page.cid = 106
+        let other = BookmarkStore.videoKey(bvid: name, page: page)
+        #expect(other != first)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appendingPathComponent("records.json")
+        let store = BookmarkStore(storageURL: file)
+        _ = store.mark(key: other, title: "Part 2", time: 43.5)
+        _ = store.mark(key: first, title: "Part 1", time: .nan)
+        store.flush()
+        let reopen = BookmarkStore(storageURL: file)
+        #expect(reopen.bookmarks(for: other).first?.timeSeconds == 43.5)
+        #expect(reopen.bookmarks(for: first).isEmpty)
+    }
+
     @Test("BookmarkStore 支持添加、按时间排序、修改备注、删除与磁盘持久化")
     @MainActor
     func bookmarkStoreCRUDAndPersistence() async throws {

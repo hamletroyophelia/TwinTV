@@ -144,7 +144,8 @@ struct LiveFeed: Decodable, Sendable {
     var following: [LiveRoom] = []
     var hasMore = false
 
-    enum CodingKeys: String, CodingKey { case card_list, has_more }
+    enum CodingKeys: String, CodingKey { case card_list, has_more, room_list, recommend_room_list }
+    struct RoomGroup: Decodable { let list: [LiveRoom]? }
     struct Card: Decodable {
         var rooms: [LiveRoom] = []
         var isFollowing = false
@@ -170,6 +171,14 @@ struct LiveFeed: Decodable, Sendable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        if c.contains(.room_list) || c.contains(.recommend_room_list) {
+            let sections: [RoomGroup] = c.list(.room_list)
+            let recommended: [LiveRoom] = c.list(.recommend_room_list)
+            var seen: Set<Int> = []
+            rooms = (recommended + sections.flatMap { $0.list ?? [] })
+                .filter { $0.roomID > 0 && $0.liveStatus > 0 && seen.insert($0.roomID).inserted }
+            return
+        }
         let cards: [Card] = c.list(.card_list)
         for card in cards {
             if card.isFollowing {
@@ -271,20 +280,24 @@ struct LivePlayInfo: Decodable, Sendable {
 
 extension BiliAPI {
     static let liveBase = "https://api.live.bilibili.com"
-    static let liveFeed = liveBase + "/xlive/app-interface/v2/index/feedV2"
+    static let liveFeed = liveBase + "/xlive/web-interface/v1/index/getList"
     static let roomPlayInfo = liveBase + "/xlive/web-room/v2/index/getRoomPlayInfo"
     /// 我关注的、正在直播（含轮播）。Cookie，未登录为 -101。
     static let followedLiveList = liveBase + "/xlive/web-ucenter/v1/xfetter/GetWebList"
     /// 我关注的全部主播（含未开播，`live_status == 0`）。原 `GetUnLiveList` 已 404 下线。
     static let followedOfflineList = liveBase + "/xlive/web-ucenter/user/following"
 
-    /// 直播推荐（含关注的主播），对应上游 `get_live_recommend`，需要 APP 签名。
-    static func getLiveRecommend(page: Int) async throws -> LiveFeed {
-        let params = BiliHTTP.signParameters([
-            ("parent_area_id", "0"), ("area_id", "0"), ("device", "switch"), ("page", String(page)),
-            ("platform", "web"), ("scale", "xxhdpi"), ("source_name", "pc"), ("mobi_app", "pc_electron"),
-        ])
-        return try await BiliHTTP.shared.getResult(liveFeed, params)
+    /// Web 首页一次返回推荐和分区列表，不能把页码当作翻页游标反复加载。
+    static func getLiveRecommend() async throws -> LiveFeed {
+        var feed: LiveFeed = try await BiliHTTP.shared.getResult(
+            liveFeed, [("platform", "web")], headers: BiliHTTP.browserHeaders(referer: "https://live.bilibili.com/"))
+        if await BiliHTTP.shared.cookies.hasLoginInfo,
+           let followed = try? await getFollowedLive(page: 1) {
+            feed.following = followed.rooms
+            let ids = Set(followed.rooms.map(\.roomID))
+            feed.rooms.removeAll { ids.contains($0.roomID) }
+        }
+        return feed
     }
 
     /// 关注列表里正在直播的一页。顺序保持接口原样。
@@ -413,11 +426,11 @@ extension FeedPresenter {
     /// 完整关注列表在直播页的「关注」，不从这里截。
     static func liveHome() -> FeedPresenter {
         FeedPresenter { page, _ in
-            let feed = try await BiliAPI.getLiveRecommend(page: page)
-            let rooms = (page == 1 ? feed.following : []) + feed.rooms
+            let feed = try await BiliAPI.getLiveRecommend()
+            let rooms = feed.following + feed.rooms
             return FeedPage(
                 items: rooms.enumerated().map { VideoCardItem(live: $0.element, index: page * 1000 + $0.offset) },
-                noMore: rooms.isEmpty)
+                noMore: !feed.hasMore || rooms.isEmpty)
         }
     }
 }

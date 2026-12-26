@@ -44,7 +44,7 @@ final class MediaCache: @unchecked Sendable {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         directory = base
-            .appendingPathComponent(Bundle.main.bundleIdentifier ?? "com.wiliwili.mac", isDirectory: true)
+            .appendingPathComponent(ResourcePaths.storageIdentifier, isDirectory: true)
             .appendingPathComponent("media", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
@@ -83,7 +83,8 @@ final class MediaCache: @unchecked Sendable {
         count(hit: true)
         // 刷新修改时间，供 LRU 排序。
         io.async { try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path) }
-        return Entry(contentRange: header, body: data.subdata(in: (4 + length)..<data.count))
+        // 直接返回 mmap 切片，避免把最多 48 MB 分段再拷贝一份到堆内存。
+        return Entry(contentRange: header, body: data[(4 + length)..<data.count])
     }
 
     func write(_ key: String, contentRange: String, body: Data) {
@@ -91,13 +92,33 @@ final class MediaCache: @unchecked Sendable {
         let url = file(key)
         io.async { [self] in
             let header = Data(contentRange.utf8)
-            var blob = Data(capacity: 4 + header.count + body.count)
-            withUnsafeBytes(of: UInt32(header.count).bigEndian) { blob.append(contentsOf: $0) }
-            blob.append(header)
-            blob.append(body)
+            var prefix = Data(capacity: 4 + header.count)
+            withUnsafeBytes(of: UInt32(header.count).bigEndian) { prefix.append(contentsOf: $0) }
+            prefix.append(header)
+            let totalBytes = Int64(prefix.count + body.count)
             let existed = FileManager.default.fileExists(atPath: url.path)
-            guard (try? blob.write(to: url, options: .atomic)) != nil else { return }
-            if knownSize < 0 { knownSize = scan().total } else if !existed { knownSize += Int64(blob.count) }
+            let tmp = directory.appendingPathComponent(".\(key).\(UUID().uuidString).tmp")
+            do {
+                guard FileManager.default.createFile(atPath: tmp.path, contents: nil) else { return }
+                let handle = try FileHandle(forWritingTo: tmp)
+                do {
+                    try handle.write(contentsOf: prefix)
+                    try handle.write(contentsOf: body)
+                    try handle.close()
+                } catch {
+                    try? handle.close()
+                    try? FileManager.default.removeItem(at: tmp)
+                    return
+                }
+                if rename(tmp.path, url.path) != 0 {
+                    try? FileManager.default.removeItem(at: tmp)
+                    return
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: tmp)
+                return
+            }
+            if knownSize < 0 { knownSize = scan().total } else if !existed { knownSize += totalBytes }
             if knownSize > Self.limitBytes { trim(to: Self.limitBytes * 9 / 10) }
         }
     }

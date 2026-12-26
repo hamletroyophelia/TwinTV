@@ -1,4 +1,3 @@
-import CryptoKit
 import Foundation
 
 /// B 站接口的错误，对应 wiliwili `ErrorCallback(message, code)` 的两个参数。
@@ -55,10 +54,15 @@ final class BiliHTTP: Sendable {
                 "Referer": "https://www.bilibili.com/client",
                 "Origin": "https://www.bilibili.com",
             ]
-            self.session = URLSession(configuration: config)
+            self.session = URLSession(configuration: config, delegate: NetClient.SameOrigin(), delegateQueue: nil)
         }
         self.retryPolicy = retryPolicy
         self.cache = cache
+    }
+
+    static func trusts(_ url: URL) -> Bool {
+        guard url.scheme == "https", (url.port ?? 443) == 443, let host = url.host?.lowercased(), url.user == nil, url.password == nil else { return false }
+        return host == "bilibili.com" || host.hasSuffix(".bilibili.com")
     }
 
     /// 按 URL 前缀失效只读元数据响应缓存。
@@ -71,93 +75,59 @@ final class BiliHTTP: Sendable {
         await cache.clear()
     }
 
-    private func cacheKey(url: String, parameters: [(String, String)]) async -> String {
-        let uid = await cookies.userID
-        return ResponseCache.cacheKey(url: url, parameters: parameters, scope: uid.isEmpty ? "anon" : uid)
+    /// 一个 GET 从查缓存、等待签名到写入结果都绑定同一次登录。只在完整解码成功后缓存。
+    private func read<T: Sendable>(
+        _ url: String, _ parameters: [(String, String)], headers: [String: String]?,
+        cacheTTL: TimeInterval?, signed: Bool,
+        decode: (Data) throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let state = await cookies.snapshot()
+        let ttl = cacheTTL ?? 0
+        let key = ttl > 0 ? ResponseCache.cacheKey(url: url, parameters: parameters, scope: state.scope) : nil
+        if let key, let cached = await cache.get(key), let decoded = try? decode(cached) {
+            try await cookies.check(state.generation)
+            return decoded
+        }
+        var query = parameters
+        if signed {
+            let mixin = try await wbi.mixinKey(using: self)
+            query = WBI.sign(parameters, mixinKey: mixin)
+        }
+        let data = try await getRaw(url, query, headers: headers, generation: state.generation).0
+        let decoded = try decode(data)
+        if let key { await cache.set(key, data: data, ttl: ttl) }
+        try await cookies.check(state.generation)
+        return decoded
     }
 
-    /// GET 并解出 `data`（或 `result`）字段，对应上游 `getResultAsync`。
-    /// 传入 `cacheTTL`（默认 nil）时对成功响应启用轻量级内存缓存；业务错误（`code != 0`）绝不缓存。
     func getResult<T: Decodable & Sendable>(
-        _ url: String,
-        _ parameters: [(String, String)] = [],
-        as type: T.Type = T.self,
-        headers: [String: String]? = nil,
-        cacheTTL: TimeInterval? = nil
+        _ url: String, _ parameters: [(String, String)] = [], as type: T.Type = T.self,
+        headers: [String: String]? = nil, cacheTTL: TimeInterval? = nil
     ) async throws -> T {
-        if let ttl = cacheTTL, ttl > 0 {
-            let key = await cacheKey(url: url, parameters: parameters)
-            if let cached = await cache.get(key),
-                let decoded = try? Self.parseEnvelope(cached, as: T.self)
-            {
-                return decoded
-            }
-            let data = try await getRaw(url, parameters, headers: headers).0
-            let decoded = try Self.parseEnvelope(data, as: T.self)
-            await cache.set(key, data: data, ttl: ttl)
-            return decoded
+        try await read(url, parameters, headers: headers, cacheTTL: cacheTTL, signed: false) {
+            try Self.parseEnvelope($0, as: type)
         }
-        let data = try await get(url, parameters, headers: headers)
-        return try Self.parseEnvelope(data, as: T.self)
     }
 
-    /// APP 签名，对应上游 `HTTP::signParameters`：加 appkey、build、ts（毫秒），按编码后的 k=v 排序拼接，
-    /// `sign = md5(query + APP_SECRET)`。
-    static func signParameters(_ parameters: [(String, String)]) -> [(String, String)] {
-        var params = parameters
-        params += [("appkey", "aa1e74ee4874176e"), ("build", "1001011000"),
-                   ("ts", String(Int(Date().timeIntervalSince1970) * 1000))]
-        let sorted = params.map { "\(WBI.escape($0.0))=\(WBI.escape($0.1))" }.sorted()
-        let digest = Insecure.MD5.hash(data: Data((sorted.joined(separator: "&") + "54e6a9a31b911cd5fc0daa66ebf94bc4").utf8))
-        return params + [("sign", digest.map { String(format: "%02x", $0) }.joined())]
-    }
-
-    /// 先确保 WBI 口令，再加上 `wts` 与 `w_rid` 签名后 GET，返回原始响应体。
-    /// 启用 `cacheTTL` 时按签名前参数建键，避免 `wts` 秒级变化导致缓存失效。
+    /// 缓存按签名前参数建键，避免时间戳变化导致缓存失效。
     func getWithWbi(
-        _ url: String,
-        _ parameters: [(String, String)] = [],
-        headers: [String: String]? = nil,
-        cacheTTL: TimeInterval? = nil
+        _ url: String, _ parameters: [(String, String)] = [],
+        headers: [String: String]? = nil, cacheTTL: TimeInterval? = nil
     ) async throws -> Data {
-        if let ttl = cacheTTL, ttl > 0 {
-            let key = await cacheKey(url: url, parameters: parameters)
-            if let cached = await cache.get(key) { return cached }
-            let mixinKey = try await wbi.mixinKey(using: self)
-            let signed = WBI.sign(parameters, mixinKey: mixinKey)
-            let data = try await getRaw(url, signed, headers: headers).0
-            await cache.set(key, data: data, ttl: ttl)
-            return data
+        try await read(url, parameters, headers: headers, cacheTTL: cacheTTL, signed: true) {
+            if (cacheTTL ?? 0) > 0 { try Self.validateEnvelope($0) }
+            return $0
         }
-        let mixinKey = try await wbi.mixinKey(using: self)
-        let signed = WBI.sign(parameters, mixinKey: mixinKey)
-        return try await get(url, signed, headers: headers)
     }
 
-    /// 先确保 WBI 口令，再加上 `wts` 与 `w_rid` 签名后 GET，对应上游 `getResultWithWbiAsync`。
     func getResultWithWbi<T: Decodable & Sendable>(
-        _ url: String,
-        _ parameters: [(String, String)] = [],
-        as type: T.Type = T.self,
-        headers: [String: String]? = nil,
-        cacheTTL: TimeInterval? = nil
+        _ url: String, _ parameters: [(String, String)] = [], as type: T.Type = T.self,
+        headers: [String: String]? = nil, cacheTTL: TimeInterval? = nil
     ) async throws -> T {
-        if let ttl = cacheTTL, ttl > 0 {
-            let key = await cacheKey(url: url, parameters: parameters)
-            if let cached = await cache.get(key),
-                let decoded = try? Self.parseEnvelope(cached, as: T.self)
-            {
-                return decoded
-            }
-            let mixinKey = try await wbi.mixinKey(using: self)
-            let signed = WBI.sign(parameters, mixinKey: mixinKey)
-            let data = try await getRaw(url, signed, headers: headers).0
-            let decoded = try Self.parseEnvelope(data, as: T.self)
-            await cache.set(key, data: data, ttl: ttl)
-            return decoded
+        try await read(url, parameters, headers: headers, cacheTTL: cacheTTL, signed: true) {
+            try Self.parseEnvelope($0, as: type)
         }
-        let data = try await getWithWbi(url, parameters, headers: headers)
-        return try Self.parseEnvelope(data, as: T.self)
     }
 
     /// 确保 Cookie 中已有服务端签发的 `buvid3`/`buvid4`（空间动态等接口会校验风控指纹）。
@@ -173,14 +143,10 @@ final class BiliHTTP: Sendable {
         headers: [String: String]? = nil,
         cacheTTL: TimeInterval? = nil
     ) async throws -> Data {
-        if let ttl = cacheTTL, ttl > 0 {
-            let key = await cacheKey(url: url, parameters: parameters)
-            if let cached = await cache.get(key) { return cached }
-            let data = try await getRaw(url, parameters, headers: headers).0
-            await cache.set(key, data: data, ttl: ttl)
-            return data
+        try await read(url, parameters, headers: headers, cacheTTL: cacheTTL, signed: false) {
+            if (cacheTTL ?? 0) > 0 { try Self.validateEnvelope($0) }
+            return $0
         }
-        return try await getRaw(url, parameters, headers: headers).0
     }
 
     /// 表单 POST，对应上游 `postResultAsync`：只检查外层 code，不关心 data。
@@ -189,7 +155,7 @@ final class BiliHTTP: Sendable {
         let data = try await postFormData(url, form, referer: referer)
         struct Head: Decodable { let code: Int; let message: String?; let msg: String? }
         guard let head = try? JSONDecoder().decode(Head.self, from: data) else {
-            throw BiliError(message: "Api error.", code: 200)
+            throw BiliError(message: "服务器返回的数据格式已变化，请稍后重试。", code: 200)
         }
         if head.code != 0 {
             let text = [head.message, head.msg].compactMap { $0 }.first { !$0.isEmpty } ?? "\(head.code)"
@@ -203,7 +169,10 @@ final class BiliHTTP: Sendable {
     }
 
     private func postFormData(_ url: String, _ form: [(String, String)], referer: String? = nil) async throws -> Data {
-        guard let requestURL = URL(string: url) else { throw BiliError(message: "Invalid url", code: -1) }
+        guard let requestURL = URL(string: url),
+              Self.trusts(requestURL) || !form.contains(where: { $0.0.hasPrefix("csrf") })
+        else { throw BiliError(message: "请求地址无效。", code: -1) }
+        try Task.checkCancellation()
         var request = URLRequest(url: requestURL)
         request.httpMethod = "POST"
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
@@ -214,8 +183,13 @@ final class BiliHTTP: Sendable {
             }
         }
         request.httpBody = Data(WBI.encodeQuery(form).utf8)
-        let cookieHeader = await cookies.headerValue()
-        if !cookieHeader.isEmpty { request.setValue(cookieHeader, forHTTPHeaderField: "Cookie") }
+        let sessionState = await cookies.snapshot()
+        guard !form.contains(where: { $0.0.hasPrefix("csrf") && $0.1 != sessionState.csrf }) else {
+            throw CancellationError()
+        }
+        if Self.trusts(requestURL), !sessionState.header.isEmpty {
+            request.setValue(sessionState.header, forHTTPHeaderField: "Cookie")
+        }
         let (data, http): (Data, HTTPURLResponse)
         do {
             // POST 写入操作绝不自动重试。
@@ -224,6 +198,7 @@ final class BiliHTTP: Sendable {
             if error.isCancellation || error is URLError { throw error }
             throw BiliError(message: error.localizedDescription, code: -1)
         }
+        try await cookies.check(sessionState.generation)
         if http.statusCode != 200 {
             throw BiliError(message: "Network error. [Status code: \(http.statusCode) ]", code: http.statusCode)
         }
@@ -236,30 +211,34 @@ final class BiliHTTP: Sendable {
         _ url: String,
         _ parameters: [(String, String)] = [],
         cookieOverride: [String: String]? = nil,
-        headers: [String: String]? = nil
+        headers: [String: String]? = nil,
+        generation: Int? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         guard var components = URLComponents(string: url) else {
-            throw BiliError(message: "Invalid url: \(url)", code: -1)
+            throw BiliError(message: "请求地址无效。", code: -1)
         }
         if !parameters.isEmpty {
             // 用与签名相同的编码，保证服务端校验 w_rid 时看到的是同一串参数。
             components.percentEncodedQuery = WBI.encodeQuery(parameters)
         }
         guard let requestURL = components.url else {
-            throw BiliError(message: "Invalid url: \(url)", code: -1)
+            throw BiliError(message: "请求地址无效。", code: -1)
         }
         var request = URLRequest(url: requestURL)
         if let headers {
-            for (field, value) in headers {
+            for (field, value) in headers where !["cookie", "authorization"].contains(field.lowercased()) {
                 request.setValue(value, forHTTPHeaderField: field)
             }
         }
+        let sessionState = await cookies.snapshot()
+        try Task.checkCancellation()
+        if let generation, generation != sessionState.generation { throw CancellationError() }
         let cookieHeader = if let cookieOverride {
             cookieOverride.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
         } else {
-            await cookies.headerValue()
+            sessionState.header
         }
-        if !cookieHeader.isEmpty {
+        if Self.trusts(requestURL), !cookieHeader.isEmpty {
             request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
         let (data, http): (Data, HTTPURLResponse)
@@ -269,6 +248,7 @@ final class BiliHTTP: Sendable {
             if error.isCancellation || error is URLError { throw error }
             throw BiliError(message: error.localizedDescription, code: -1)
         }
+        try await cookies.check(sessionState.generation)
         if http.statusCode != 200 {
             throw BiliError(
                 message: "Network error. [Status code: \(http.statusCode) ]", code: http.statusCode)
@@ -284,7 +264,7 @@ final class BiliHTTP: Sendable {
             let msg: String?
         }
         guard let head = try? JSONDecoder().decode(Head.self, from: data) else {
-            throw BiliError(message: "Api error.", code: 200)
+            throw BiliError(message: "服务器返回的数据格式已变化，请稍后重试。", code: 200)
         }
         guard head.code == 0 else {
             let text = [head.message, head.msg].compactMap { $0 }.first { !$0.isEmpty } ?? "\(head.code)"
@@ -298,15 +278,15 @@ final class BiliHTTP: Sendable {
         do {
             envelope = try JSONDecoder().decode(Envelope<T>.self, from: data)
         } catch {
-            throw BiliError(message: "Api error. \n\(error)", code: 200)
+            throw BiliError(message: "服务器返回的数据格式已变化，请稍后重试。", code: 200)
         }
         guard envelope.code == 0 else {
-            throw BiliError(message: envelope.message ?? "Param error", code: envelope.code)
+            throw BiliError(message: envelope.message ?? "请求参数有误。", code: envelope.code)
         }
         if let value = envelope.data ?? envelope.result {
             return value
         }
-        throw BiliError(message: "Cannot find data", code: -1)
+        throw BiliError(message: "服务器没有返回可用数据。", code: -1)
     }
 
     private struct Envelope<T: Decodable>: Decodable {
@@ -344,14 +324,38 @@ actor CookieStore {
         values["buvid3"] = Self.randomHex(32)
     }
 
+    private(set) var generation = 0
+    var scope: String { "\(userID.isEmpty ? "anon" : userID)-\(generation)" }
+    func snapshot() -> (generation: Int, scope: String, header: String, csrf: String) {
+        (generation, scope, headerValue(), csrf)
+    }
+
+    func check(_ expected: Int) throws {
+        try Task.checkCancellation()
+        guard expected == generation else { throw CancellationError() }
+    }
+
+    nonisolated static func isLogin(_ values: [String: String]) -> Bool {
+        guard let uid = values["DedeUserID"], let number = UInt64(uid), number > 0 else { return false }
+        return !(values["bili_jct"] ?? "").isEmpty && !(values["SESSDATA"] ?? "").isEmpty
+    }
+
+    /// Replace the whole set so optional cookies from an earlier login cannot survive a switch.
+    func replace(with newValues: [String: String]) {
+        values = newValues
+        if values["buvid3"] == nil { values["buvid3"] = Self.randomHex(32) }
+        generation += 1
+    }
+
     /// 登出时清空登录 Cookie，只保留新的 buvid3。
     func resetToAnonymous() {
-        values = ["buvid3": Self.randomHex(32)]
+        replace(with: [:])
     }
 
     func all() -> [String: String] { values }
 
-    func set(_ newValues: [String: String]) {
+    func set(_ newValues: [String: String], generation expected: Int) {
+        guard expected == generation else { return }
         values.merge(newValues) { _, new in new }
     }
 
@@ -362,7 +366,7 @@ actor CookieStore {
     /// 对应上游 `ProgramConfig::getUserID()`。
     var userID: String { values["DedeUserID"] ?? "" }
     /// 对应上游 `ProgramConfig::hasLoginInfo()`。
-    var hasLoginInfo: Bool { !userID.isEmpty && userID != "0" && !csrf.isEmpty }
+    var hasLoginInfo: Bool { Self.isLogin(values) }
 
     func headerValue() -> String {
         values.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: "; ")
@@ -386,6 +390,7 @@ private actor BuvidStore {
             return
         }
         let task = Task {
+            let generation = await http.cookies.generation
             struct SPI: Decodable {
                 let b_3: String?
                 let b_4: String?
@@ -397,7 +402,7 @@ private actor BuvidStore {
                 var update: [String: String] = [:]
                 if let b3 = spi.b_3, !b3.isEmpty { update["buvid3"] = b3 }
                 if let b4 = spi.b_4, !b4.isEmpty { update["buvid4"] = b4 }
-                if !update.isEmpty { await http.cookies.set(update) }
+                if !update.isEmpty { await http.cookies.set(update, generation: generation) }
             }
         }
         inFlight = task

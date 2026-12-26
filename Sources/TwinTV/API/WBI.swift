@@ -84,7 +84,8 @@ actor WBIKeyStore {
             do {
                 data = try await http.get(BiliAPI.nav)
             } catch {
-                throw BiliError(message: "WBI签名获取失败", code: -412)
+                if error.isCancellation || error is URLError { throw error }
+                throw BiliError(message: "暂时无法获取接口签名，请稍后重试。", code: -412)
             }
             // nav 在未登录时 code 为 -101，但 data.wbi_img 仍然存在，所以不走通用外层解析。
             struct Nav: Decodable {

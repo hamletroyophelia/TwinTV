@@ -36,53 +36,12 @@ struct SleepTimerAndChannelTests {
         #expect(!timer.isActive)
     }
 
-    @Test("YouTubeAPI.parseChannelInfo 解析新旧两种频道头部结构与订阅状态")
-    func parseChannelInfoSupportsModernAndLegacyHeaders() {
-        let legacyJSON: [String: Any] = [
-            "header": [
-                "c4TabbedHeaderRenderer": [
-                    "title": ["simpleText": "Legacy Channel"],
-                    "avatar": ["thumbnails": [["url": "https://yt3.ggpht.com/a.jpg"]]],
-                    "subscriberCountText": ["simpleText": "12.3万位订阅者"],
-                ]
-            ],
-            "metadata": [
-                "channelMetadataRenderer": [
-                    "description": "Channel bio"
-                ]
-            ],
-            "subscribeButton": [
-                "subscribeButtonRenderer": ["subscribed": true]
-            ],
-        ]
-        let legacy = YouTubeAPI.parseChannelInfo(legacyJSON, channelID: "UClegacy")
-        #expect(legacy.name == "Legacy Channel")
-        #expect(legacy.avatar == "https://yt3.ggpht.com/a.jpg")
-        #expect(legacy.subscribers == "12.3万位订阅者")
-        #expect(legacy.description == "Channel bio")
-        #expect(legacy.isSubscribed == true)
-
-        let modernJSON: [String: Any] = [
-            "header": [
-                "pageHeaderViewModel": [
-                    "title": ["dynamicTextViewModel": ["text": ["content": "Modern Channel"]]],
-                    "image": ["decoratedAvatarViewModel": ["avatar": ["avatarViewModel": ["image": ["sources": [["url": "https://yt3.ggpht.com/b.jpg"]]]]]]],
-                    "metadata": [
-                        "contentMetadataViewModel": [
-                            "metadataRows": [
-                                ["metadataParts": [["text": ["content": "@modern"]]]],
-                                ["metadataParts": [["text": ["content": "1.5M subscribers"]]]],
-                            ]
-                        ]
-                    ],
-                ]
-            ],
-            "subscribeButtonViewModel": ["isSubscribed": true],
-        ]
-        let modern = YouTubeAPI.parseChannelInfo(modernJSON, channelID: "UCmodern")
-        #expect(modern.name == "Modern Channel")
-        #expect(modern.avatar == "https://yt3.ggpht.com/b.jpg")
-        #expect(modern.subscribers == "1.5M subscribers")
-        #expect(modern.isSubscribed == true)
+    @Test("频道订阅关系和公开资料分开解析，支持隐藏订阅数")
+    func parseChannelSubscription() throws {
+        let page = try YouTubeDataClient.decode(Data(#"{"items":[{"id":"subscription","snippet":{"resourceId":{"kind":"youtube#channel","channelId":"UCabc"}}},{"id":"UCabc","snippet":{"title":"测试频道"}}]}"#.utf8), status: 200)
+        #expect(page.items.first?.snippet?.resourceId?.channelId == "UCabc")
+        let channel = try #require(page.items.last?.channel)
+        #expect(channel.id == "UCabc" && channel.name == "测试频道")
+        #expect(!channel.isSubscribed && channel.subscribers == "")
     }
 }

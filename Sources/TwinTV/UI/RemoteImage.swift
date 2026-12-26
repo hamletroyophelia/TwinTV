@@ -10,6 +10,8 @@ actor ImagePipeline {
     static let shared = ImagePipeline()
 
     private let session: URLSession
+    private let ephemeral: URLSession
+    private var discardedThrough = 0
     /// NSCache 本身线程安全；标成 nonisolated 让界面能同步查缓存（见 `cached`）。
     private nonisolated(unsafe) let memory = NSCache<NSString, NSImage>()
     /// 进度条雪碧图：原尺寸 CGImage，不和封面共用降采样缓存（降采样会对不齐格子，反取位图也会得到 nil）。
@@ -21,6 +23,9 @@ actor ImagePipeline {
         var waiters: Int
     }
     private var inflight: [String: Flight] = [:]
+    private var activePrefetches = 0
+    /// 后台预加载并发上限：避免快速滚动时占满 URLSession 连接池，挤占当前屏幕可见封面的加载。
+    nonisolated static let maxConcurrentPrefetches = 6
     private struct SpriteFlight {
         let id: Int
         let task: Task<CGImage?, Never>
@@ -35,8 +40,15 @@ actor ImagePipeline {
 
     /// 清除磁盘与内存里的图片缓存。
     func clear() {
-        urlCache.removeAllCachedResponses()
+        discardedThrough = nextFlightID
+        for flight in inflight.values { flight.task.cancel() }
+        for flight in spriteInflight.values { flight.task.cancel() }
+        inflight.removeAll()
+        spriteInflight.removeAll()
+        activePrefetches = 0
         memory.removeAllObjects()
+        sprites.removeAllObjects()
+        urlCache.removeAllCachedResponses()
     }
 
     init(protocolClasses: [AnyClass]? = nil) {
@@ -44,8 +56,14 @@ actor ImagePipeline {
         let config = NetClient.configuration(.images, cache: urlCache)
         if let protocolClasses { config.protocolClasses = protocolClasses }  // 测试用假网络
         session = URLSession(configuration: config)
-        // 内存缓存上限约 150 MB（按解码后的像素计），超出时系统按最近最少使用释放。
+        // YouTube thumbnails and channel avatars are only cached in memory.
+        let transient = NetClient.configuration(.images)
+        transient.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if let protocolClasses { transient.protocolClasses = protocolClasses }
+        ephemeral = URLSession(configuration: transient)
+        // 内存缓存上限约 150 MB（按解码后的像素计），并限制条目数防止小图标无限堆积。
         memory.totalCostLimit = 150 << 20
+        memory.countLimit = 300
         // 一张高清雪碧图大约 50 MB，留出两三张给进度条预览，不挤占封面缓存。
         sprites.totalCostLimit = 180 << 20
         sprites.countLimit = 6
@@ -56,15 +74,29 @@ actor ImagePipeline {
         memory.object(forKey: "\(url.absoluteString)#\(pixelWidth)" as NSString)
     }
 
+    private nonisolated static func accepts(_ url: URL) -> Bool {
+        ["http", "https"].contains(url.scheme?.lowercased() ?? "") &&
+            url.host != nil && url.user == nil && url.password == nil
+    }
+
+    nonisolated static func isBiliImage(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased(), accepts(url) else { return false }
+        return ["hdslb.com", "bilivideo.com", "bilibili.com"].contains {
+            host == $0 || host.hasSuffix("." + $0)
+        }
+    }
+
+    private func imageSession(_ url: URL) -> URLSession {
+        Self.isBiliImage(url) ? session : ephemeral
+    }
+
     /// 构造带浏览器 UA 与（针对 B 站 CDN 的）Referer 请求，防止 `hdslb.com/bfs/videoshot/` 等雪碧图返回 403。
     nonisolated static func makeRequest(for url: URL) -> URLRequest {
         var req = URLRequest(url: url)
         req.setValue(
             "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
             forHTTPHeaderField: "User-Agent")
-        if let host = url.host?.lowercased(),
-           host.hasSuffix("hdslb.com") || host.hasSuffix("bilivideo.com") || host.hasSuffix("bilibili.com")
-        {
+        if isBiliImage(url) {
             req.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
         }
         return req
@@ -72,6 +104,7 @@ actor ImagePipeline {
 
     /// `pixelWidth`：按屏幕像素计的目标宽度；解码结果不超过它。
     func image(for url: URL, pixelWidth: Int) async -> NSImage? {
+        guard Self.accepts(url), !Task.isCancelled else { return nil }
         let key = "\(url.absoluteString)#\(pixelWidth)" as NSString
         if let cached = memory.object(forKey: key) { return cached }
         let flight: Flight
@@ -79,7 +112,7 @@ actor ImagePipeline {
             existing.waiters += 1
             flight = existing
         } else {
-            let session = self.session
+            let session = imageSession(url)
             let request = Self.makeRequest(for: url)
             let task = Task<NSImage?, Never>.detached(priority: .utility) {
                 guard let (data, resp) = try? await session.data(for: request), !Task.isCancelled else { return nil }
@@ -96,9 +129,10 @@ actor ImagePipeline {
         } onCancel: {
             Task { await self.leave(name, id: id) }
         }
+        guard id > discardedThrough else { return nil }
         if inflight[key as String]?.id == flight.id { inflight[key as String] = nil }
-        if let image, let rep = image.representations.first {
-            memory.setObject(image, forKey: key, cost: rep.pixelsWide * rep.pixelsHigh * 4)
+        if let image {
+            memory.setObject(image, forKey: key, cost: Self.pixelCost(of: image))
         }
         return image
     }
@@ -119,9 +153,11 @@ actor ImagePipeline {
     func inflightCount() -> Int { inflight.count }
 
     /// 预加载即将滚入视口的封面图（后台低优先级解码进内存缓存，滚到时同步命中零闪烁）。
+    /// 受 `maxConcurrentPrefetches` 限流，避免快速滚动时抢占屏幕内可见封面的网络带宽。
     func prefetch(_ urls: [URL], pixelWidth: Int) {
-        let session = self.session
-        for url in urls.prefix(16) {
+        for url in urls.prefix(16) where Self.accepts(url) {
+            let session = imageSession(url)
+            guard activePrefetches < Self.maxConcurrentPrefetches else { break }
             let keyStr = "\(url.absoluteString)#\(pixelWidth)"
             if memory.object(forKey: keyStr as NSString) != nil || inflight[keyStr] != nil { continue }
             let request = Self.makeRequest(for: url)
@@ -132,21 +168,30 @@ actor ImagePipeline {
             }
             nextFlightID += 1
             let id = nextFlightID
+            activePrefetches += 1
             inflight[keyStr] = Flight(id: id, task: task, waiters: 1)
             Task {
                 let img = await task.value
-                if let img, let rep = img.representations.first {
-                    self.memory.setObject(img, forKey: keyStr as NSString, cost: rep.pixelsWide * rep.pixelsHigh * 4)
-                }
-                if self.inflight[keyStr]?.id == id { self.inflight[keyStr] = nil }
+                self.finishPrefetch(key: keyStr, id: id, image: img)
             }
         }
     }
 
+    private func finishPrefetch(key: String, id: Int, image: NSImage?) {
+        guard id > discardedThrough else { return }
+        activePrefetches = max(0, activePrefetches - 1)
+        if let image {
+            memory.setObject(image, forKey: key as NSString, cost: Self.pixelCost(of: image))
+        }
+        if inflight[key]?.id == id { inflight[key] = nil }
+    }
+
     /// 原始字节（复制、保存原图用）。走同一个会话，磁盘缓存里有就不再下载。
     func data(for url: URL) async -> Data? {
-        let session = self.session
-        return await Task.detached(priority: .userInitiated) { try? await session.data(from: url).0 }.value
+        guard Self.accepts(url), let (data, response) = try? await imageSession(url).data(for: Self.makeRequest(for: url)),
+              !Task.isCancelled, let http = response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode) else { return nil }
+        return data
     }
 
     /// 同步查一张已解码的大图里的位图（拖动预览要在拖动中同步取格子）。
@@ -162,16 +207,18 @@ actor ImagePipeline {
 
     /// 原尺寸/高清下载并解码雪碧图。非 2xx 不写入内存缓存；忽略磁盘缓存，避免以前不带 Referer 的 403 被反复命中。
     func spriteImage(for url: URL) async -> CGImage? {
+        guard Self.accepts(url), !Task.isCancelled else { return nil }
         let key = url.absoluteString
         if let hit = sprites.object(forKey: key as NSString) { return hit.image }
         if let existing = spriteInflight[key] {
             let image = await existing.task.value
+            guard existing.id > discardedThrough else { return nil }
             if let image, sprites.object(forKey: key as NSString) == nil {
                 sprites.setObject(SpriteSheet(image), forKey: key as NSString, cost: image.width * image.height * 4)
             }
             return image
         }
-        let session = self.session
+        let session = imageSession(url)
         var request = Self.makeRequest(for: url)
         request.cachePolicy = .reloadIgnoringLocalCacheData
         let task = Task<CGImage?, Never>.detached(priority: .userInitiated) {
@@ -183,6 +230,7 @@ actor ImagePipeline {
         let flight = SpriteFlight(id: nextFlightID, task: task)
         spriteInflight[key] = flight
         let image = await task.value
+        guard flight.id > discardedThrough else { return nil }
         if spriteInflight[key]?.id == flight.id { spriteInflight[key] = nil }
         if let image {
             sprites.setObject(SpriteSheet(image), forKey: key as NSString, cost: image.width * image.height * 4)
@@ -192,15 +240,26 @@ actor ImagePipeline {
 
     /// 预热进度条前 2 张雪碧图，悬停时直接命中内存缓存且不互相挤出。
     func prefetchSprites(_ urls: [URL]) async {
+        let initialDiscard = discardedThrough
         for url in urls.prefix(2) {
+            guard !Task.isCancelled, discardedThrough == initialDiscard else { return }
             if sprites.object(forKey: url.absoluteString as NSString) != nil { continue }
             _ = await spriteImage(for: url)
         }
     }
 
-    /// ImageIO 降采样：直接解码成目标尺寸，不先解出整张大图。
-    private static func decode(_ data: Data, maxPixel: Int) -> NSImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+    /// 计算 `decode` 生成的 `NSImage` 真实像素字节开销：`decode` 把 `image.size` 设为 `CGImage` 像素尺寸，
+    /// 避免 Retina 屏上 `NSCGImageSnapshotRep.pixelsWide` 按 2× 缩放虚报 4 倍开销导致 `NSCache` 过早驱逐。
+    private nonisolated static func pixelCost(of image: NSImage) -> Int {
+        let w = max(1, Int(image.size.width.rounded()))
+        let h = max(1, Int(image.size.height.rounded()))
+        return w * h * 4
+    }
+
+    /// ImageIO 降采样：直接解码成目标尺寸，不先解出整张大图，且关闭源图缓存避免保留原图位图。
+    nonisolated static func decode(_ data: Data, maxPixel: Int) -> NSImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixel),
@@ -216,7 +275,8 @@ actor ImagePipeline {
     /// 雪碧图解码：保留完整网格比例；对于 B 站 4800×2700 超大高清雪碧图（单张 52 MB）等比限幅到 2400px 宽（13 MB，单格仍达 240×135），
     /// 避免 4 倍内存占用导致 NSCache 立即驱逐首页雪碧图。
     nonisolated static func decodeSprite(_ data: Data) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else { return nil }
         let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let width = props?[kCGImagePropertyPixelWidth] as? Int ?? 0
         let height = props?[kCGImagePropertyPixelHeight] as? Int ?? 0
@@ -253,11 +313,19 @@ struct RemoteImage: View {
 
     @Environment(\.displayScale) private var scale
     @State private var image: NSImage?
+    @State private var loadedURL: URL?
 
     var body: some View {
+        let pixels = Int(width * scale)
+        // 同步直读内存缓存：滚回已看过的卡片时首帧即出图，避免先空白一帧再淡入的布局与重绘抖动。
+        let displayImage: NSImage? = {
+            if loadedURL == url, let image { return image }
+            guard let url else { return nil }
+            return ImagePipeline.shared.cached(url, pixelWidth: pixels)
+        }()
         ZStack {
-            if let image {
-                Image(nsImage: image)
+            if let displayImage {
+                Image(nsImage: displayImage)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: contentMode)
@@ -265,20 +333,29 @@ struct RemoteImage: View {
             }
         }
         .task(id: url) {
-            guard let url else { image = nil; finished?.wrappedValue = true; return }
-            let pixels = Int(width * scale)
+            guard let url else {
+                image = nil
+                loadedURL = nil
+                finished?.wrappedValue = true
+                return
+            }
             if let hit = ImagePipeline.shared.cached(url, pixelWidth: pixels) {
                 image = hit
+                loadedURL = url
                 finished?.wrappedValue = true
                 return
             }
             // 换了地址（卡片复用）时先清掉旧图，避免短暂显示别的视频的封面。
-            if image != nil { image = nil }
+            if image != nil {
+                image = nil
+                loadedURL = nil
+            }
             if finished?.wrappedValue == true { finished?.wrappedValue = false }
             let loaded = await ImagePipeline.shared.image(for: url, pixelWidth: pixels)
             guard !Task.isCancelled else { return }
             withAnimation(TwinMotion.fade) {
                 image = loaded
+                loadedURL = url
                 finished?.wrappedValue = true
             }
         }

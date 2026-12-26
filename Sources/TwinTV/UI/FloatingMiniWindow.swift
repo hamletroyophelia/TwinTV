@@ -16,9 +16,11 @@ final class FloatingMiniWindow {
     }
 
     private var panel: FloatingPanel?
+    private var previousOrigin: NSPoint?
     private var onDockBack: (() -> Void)?
     private var onClose: (() -> Void)?
     private weak var borrowedWebView: NSView?
+    private weak var borrowedController: YouTubePlayerController?
     private weak var originalWebSuperview: NSView?
     private var originalWebFrame: NSRect = .zero
 
@@ -47,7 +49,9 @@ final class FloatingMiniWindow {
             accent: TwinTheme.bilibili,
             title: title,
             onTogglePlay: {
-                if player.timeControlStatus == .playing { player.pause() } else { player.play() }
+                if PlaybackControlsModel.shouldPause(status: player.timeControlStatus, rate: player.rate) {
+                    player.pause()
+                } else { player.play() }
             },
             onDockBack: { [weak self] in self?.dockBack() },
             onClose: { [weak self] in self?.closeAndStop() }
@@ -66,21 +70,34 @@ final class FloatingMiniWindow {
         self.onDockBack = onDockBack
         self.onClose = onClose
 
+        controller.beginTransfer()
+        borrowedController = controller
+        controller.borrowed = true
         let webView = controller.ensureWebView()
         borrowedWebView = webView
         originalWebSuperview = webView.superview
         originalWebFrame = webView.frame
         webView.removeFromSuperview()
 
-        let content = FloatingPanelContent(
-            mediaView: webView,
-            accent: TwinTheme.youtube,
-            title: title,
-            onTogglePlay: { controller.togglePlay() },
-            onDockBack: { [weak self] in self?.dockBack() },
-            onClose: { [weak self] in self?.closeAndStop() }
-        )
-        present(content: content)
+        let content = NSView()
+        let titleBar = NSHostingView(rootView: YouTubeWindowBar(
+            title: title, onDock: { [weak self] in self?.dockBack() }, onClose: { [weak self] in self?.closeAndStop() }))
+        content.addSubview(titleBar)
+        content.addSubview(webView)
+        titleBar.translatesAutoresizingMaskIntoConstraints = false
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            titleBar.topAnchor.constraint(equalTo: content.topAnchor),
+            titleBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            titleBar.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            titleBar.heightAnchor.constraint(equalToConstant: MiniPlayerMetrics.youtubeBar),
+            webView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            webView.topAnchor.constraint(equalTo: titleBar.bottomAnchor),
+            webView.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+        ])
+        present(content: content, youtube: true)
+        controller.checkVisibility()
     }
 
     /// 收回主窗口（不停止播放）。
@@ -102,29 +119,35 @@ final class FloatingMiniWindow {
         dismissInternal(notify: false)
     }
 
-    private func present(content: FloatingPanelContent) {
-        let size = NSSize(width: 400, height: 225)
+    private func present(content: NSView, youtube: Bool = false) {
+        let size = NSSize(width: 400, height: 225 + (youtube ? MiniPlayerMetrics.youtubeBar : 0))
         let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let rect = NSRect(
+        var rect = NSRect(
             x: screen.maxX - size.width - 28,
             y: screen.minY + 28,
             width: size.width,
             height: size.height)
 
+        if let previousOrigin, NSScreen.screens.contains(where: {
+            $0.visibleFrame.contains(NSRect(origin: previousOrigin, size: size))
+        }) {
+            rect.origin = previousOrigin
+        }
         let p = FloatingPanel(
             contentRect: rect,
             styleMask: [.borderless, .resizable, .nonactivatingPanel],
             backing: .buffered,
             defer: false)
+        p.hidesOnDeactivate = false
         p.level = .floating
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
         p.isMovableByWindowBackground = true
-        p.aspectRatio = NSSize(width: 16, height: 9)
-        p.minSize = NSSize(width: 280, height: 158)
-        p.maxSize = NSSize(width: 800, height: 450)
+        if !youtube { p.aspectRatio = NSSize(width: 16, height: 9) }
+        p.minSize = youtube ? NSSize(width: 360, height: 202 + MiniPlayerMetrics.youtubeBar) : NSSize(width: 280, height: 158)
+        p.maxSize = NSSize(width: 800, height: 450 + (youtube ? MiniPlayerMetrics.youtubeBar : 0))
         p.contentView = content
         p.orderFrontRegardless()
         panel = p
@@ -132,15 +155,21 @@ final class FloatingMiniWindow {
 
     private func dismissInternal(notify: Bool) {
         if let webView = borrowedWebView {
+            borrowedController?.beginTransfer()
             webView.removeFromSuperview()
+            webView.translatesAutoresizingMaskIntoConstraints = true
             if let host = originalWebSuperview {
                 webView.frame = host.bounds.isEmpty ? originalWebFrame : host.bounds
                 webView.autoresizingMask = [.width, .height]
                 host.addSubview(webView)
             }
         }
+        borrowedController?.borrowed = false
+        borrowedController?.checkVisibility()
+        borrowedController = nil
         borrowedWebView = nil
         originalWebSuperview = nil
+        if let panel { previousOrigin = panel.frame.origin }
         panel?.orderOut(nil)
         panel?.contentView = nil
         panel = nil
@@ -342,5 +371,27 @@ private struct FloatingPanelControls: View {
         }
         .buttonStyle(.twinPress)
         .help(help)
+    }
+}
+
+
+private struct YouTubeWindowBar: View {
+    let title: String
+    let onDock: () -> Void
+    let onClose: () -> Void
+
+    var body: some View {
+        HStack(spacing: TwinSpacing.m) {
+            Image(systemName: "line.3.horizontal").foregroundStyle(.secondary)
+            Text(title.isEmpty ? "YouTube" : title).font(TwinFont.label).lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: onDock) { Image(systemName: "pip.exit") }.twinIconLabel("收回主窗口")
+            Button(action: onClose) { Image(systemName: "xmark") }.twinIconLabel("关闭播放")
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal, TwinSpacing.m)
+        .frame(maxHeight: .infinity)
+        .background(.regularMaterial)
+        .gesture(WindowDragGesture())
     }
 }

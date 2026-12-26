@@ -15,6 +15,14 @@ struct SeasonEpisode: Decodable, Sendable, Hashable, Identifiable {
     /// 秒（接口给的是毫秒）。
     var duration = 0
 
+    init(local item: DownloadItem) {
+        id = item.epID ?? 0
+        cid = item.cid
+        bvid = item.bvid
+        title = item.part.isEmpty ? item.title : item.part
+        cover = item.cover
+    }
+
     enum CodingKeys: String, CodingKey { case id, ep_id, aid, cid, bvid, title, long_title, cover, badge, duration }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -55,6 +63,13 @@ struct Season: Decodable, Sendable {
     enum CodingKeys: String, CodingKey {
         case season_id, season_title, title, cover, evaluate, rating, episodes, section, stat, type_name, new_ep
     }
+    init(local item: DownloadItem, series: [DownloadItem]) {
+        seasonID = item.seasonID ?? 0
+        title = item.title
+        cover = item.cover
+        episodes = series.filter(\.isEpisode).map(SeasonEpisode.init(local:))
+    }
+
     enum RatingKeys: String, CodingKey { case score }
     enum StatKeys: String, CodingKey { case views, danmakus, favorites }
     enum NewEpKeys: String, CodingKey { case desc }

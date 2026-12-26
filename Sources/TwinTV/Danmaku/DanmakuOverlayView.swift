@@ -28,7 +28,9 @@ final class DanmakuOverlayView: NSView {
     private var playerStateObservation: NSKeyValueObservation?
     private let personMasker = DanmakuPersonMasker()
     /// 没有 AVPlayer 时用的时钟（秒，单调递增）。YouTube 的画面在网页视图里，直播弹幕用它排布。
-    var clock: (() -> Double)?
+    var clock: (() -> Double)? {
+        didSet { updateDisplayLinkPause() }
+    }
     /// 当前时间：有时钟用时钟，否则取播放器的时间。
     private var now: Double? { clock?() ?? player?.currentTime().seconds }
     /// 全屏播放器镜像；直播追加弹幕时同步到第二个视频窗口。
@@ -85,6 +87,10 @@ final class DanmakuOverlayView: NSView {
         }
     }
 
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
     @objc private func renderConditionsChanged() {
         Task { @MainActor in
             self.updateDisplayLinkPause()
@@ -96,13 +102,20 @@ final class DanmakuOverlayView: NSView {
         }
     }
 
-    /// CPU 调度优化：弹幕关闭、没有弹幕或播放器暂停时直接冻结 CADisplayLink，空闲 CPU 占用降至 0%；
+    /// 当前弹幕层是否应当驱动 DisplayLink（供调度与单元测试统一判定）。
+    var shouldRunDisplayLink: Bool {
+        guard !isHiddenOrHasHiddenAncestor, settings.on, !items.isEmpty else { return false }
+        let base = RenderGovernor.decision(.danmaku, for: self)
+        let playerActive = clock != nil || player?.timeControlStatus == .playing
+        return base.run && playerActive
+    }
+
+    /// CPU 调度优化：弹幕关闭、没有弹幕、无播放器/暂停或视图隐藏时直接冻结 CADisplayLink，空闲 CPU 占用降至 0%；
     /// 同时卸载智能防挡 VideoOutput，避免暂停/隐藏窗口时保留采样管线。
     private func updateDisplayLinkPause() {
         guard let link = displayLink else { return }
         let base = RenderGovernor.decision(.danmaku, for: self)
-        let playerActive = clock != nil || player == nil || player?.timeControlStatus == .playing
-        let shouldRun = base.run && settings.on && !items.isEmpty && playerActive
+        let shouldRun = shouldRunDisplayLink
         RenderGovernor.apply(RenderDecision(run: shouldRun, maxFPS: base.maxFPS), to: link)
         if !shouldRun {
             personMasker.detach(from: layer)
@@ -319,6 +332,8 @@ final class DanmakuOverlayView: NSView {
     }
 
     private func spawn(upTo t: Double) {
+        // 绝大多数帧没有新弹幕到达，直接早退避免重复算行数与样式快照。
+        guard nextIndex < items.count, items[nextIndex].time <= t else { return }
         let width = bounds.width
         // 防挡字幕区：开启且显示区域 > 84% 时，自动保留底部 16% 区域不排滚动/底部弹幕。
         let effectiveArea = (settings.protectSubtitles && settings.area > 84) ? 84.0 : settings.area
@@ -331,6 +346,11 @@ final class DanmakuOverlayView: NSView {
 
         let scale = window?.backingScaleFactor ?? lastBackingScale
         lastBackingScale = scale
+        // 本帧复用已缓存的样式快照，消除每条弹幕 3–9 次 UserDefaults 查询。
+        let style = DanmakuRasterizer.Style(
+            fontFamily: settings.fontFamily,
+            strokeWidth: settings.strokeWidth,
+            shadow: settings.dropShadow)
 
         while nextIndex < items.count, items[nextIndex].time <= t {
             let item = items[nextIndex]
@@ -351,8 +371,8 @@ final class DanmakuOverlayView: NSView {
 
             // Type 7 高级特效弹幕：自由定位、路径移动、3D 旋转与透明度渐变，不占普通行槽。
             if let special = item.special {
-                let image = rasterizer.cached(item, base: fontSize, scale: scale)
-                    ?? rasterizer.raster(item, base: fontSize, scale: scale)
+                let image = rasterizer.cached(item, base: fontSize, scale: scale, style: style)
+                    ?? rasterizer.raster(item, base: fontSize, scale: scale, style: style)
                 let layer = layerPool.popLast() ?? CALayer()
                 layer.contents = image.cgImage
                 layer.contentsScale = image.scale
@@ -378,8 +398,9 @@ final class DanmakuOverlayView: NSView {
             }
 
             // 先只量宽度排行；找不到空行的弹幕直接丢弃，不画。缓存里有就连量都省了。
-            let cached = rasterizer.cached(item, base: fontSize, scale: scale)
-            let length = cached?.size.width ?? rasterizer.measure(item, base: fontSize).width
+            let cached = rasterizer.cached(item, base: fontSize, scale: scale, style: style)
+            let measured = cached?.size ?? rasterizer.measure(item, base: fontSize, style: style)
+            let length = measured.width
             let speed = (width + length) / CGFloat(second)
             var line: Int?
             for k in 0..<lines {
@@ -406,7 +427,7 @@ final class DanmakuOverlayView: NSView {
             }
             guard let line else { continue }  // 没有空行：丢弃，与上游一致
 
-            let image = cached ?? rasterizer.raster(item, base: fontSize, scale: scale)
+            let image = cached ?? rasterizer.raster(item, base: fontSize, scale: scale, measuredSize: measured, style: style)
             let layer = layerPool.popLast() ?? CALayer()
             layer.contents = image.cgImage
             layer.contentsScale = image.scale

@@ -9,11 +9,13 @@ struct VideoGridView: View {
     let onSelect: (VideoCardItem) -> Void
     @AppStorage(AppSettings.Key.removeAds) private var removeAds = true
     @Environment(\.miniPlayerRefreshLift) private var miniPlayerRefreshLift
+    @Environment(\.openYouTubeChannel) private var openChannel
+    @Environment(\.openUpSpace) private var openSpace
     @State private var toasts = TwinToastState()
 
-    /// 显示时过滤，切换“去除广告”立即生效，不需要重新请求。
+    /// 显示时过滤，切换“去除广告”立即生效，不需要重新请求；直接复用 presenter 预缓存的无广告列表避免每次重绘 O(N) 过滤。
     private var visibleItems: [VideoCardItem] {
-        removeAds ? presenter.items.filter { !$0.isAd } : presenter.items
+        removeAds ? presenter.nonAdItems : presenter.items
     }
 
     private let columns = [
@@ -24,6 +26,16 @@ struct VideoGridView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 Color.clear.frame(height: 0).id(Self.topID)
+                if let notice = presenter.notice, !visibleItems.isEmpty {
+                    HStack(spacing: TwinSpacing.s) {
+                        Label(notice, systemImage: "info.circle")
+                        Spacer()
+                        Button("重新加载") { presenter.requestData(refresh: true) }
+                            .buttonStyle(.link).disabled(presenter.requesting)
+                    }
+                    .font(TwinFont.small).foregroundStyle(.secondary)
+                    .padding(.horizontal, TwinSpacing.page).padding(.vertical, TwinSpacing.xs)
+                }
                 LazyVGrid(columns: columns, alignment: .leading, spacing: TwinSpacing.grid + 8) {
                     ForEach(visibleItems) { item in
                         Button { onSelect(item) } label: { VideoCardView(item: item).equatable() }
@@ -33,14 +45,27 @@ struct VideoGridView: View {
                                 presenter.prefetchUpcomingCovers(after: item)
                             }
                             .contextMenu {
+                                if item.ownerID > 0 {
+                                    Button("查看 UP 主主页", systemImage: "person.crop.circle") { openSpace(item.ownerID) }
+                                }
+                                if case .youtube(let id) = item.target {
+                                    if YouTubeAPI.isChannelID(item.channelID) {
+                                        Button("查看频道", systemImage: "person.crop.circle") {
+                                            openChannel(.init(id: item.channelID, name: item.authorName))
+                                        }
+                                    }
+                                    localAction(item, id: id, kind: .later)
+                                    localAction(item, id: id, kind: .star)
+                                    Divider()
+                                }
                                 if let queueItem = PlayQueueItem(card: item), !item.isAd {
                                     Button("加入播放清单", systemImage: "text.badge.plus") {
                                         PlayQueueStore.shared.append(queueItem)
                                         toasts.show("已加入播放清单")
                                     }
-                                    Button("下一首播放", systemImage: "text.insert") {
+                                    Button("下一个播放", systemImage: "text.insert") {
                                         PlayQueueStore.shared.playNext(queueItem)
-                                        toasts.show("已排到下一首播放")
+                                        toasts.show("已排到下一个播放")
                                     }
                                     if case .video(let bvid) = item.target, AccountModel.shared.isLoggedIn {
                                         Button("加入稍后再看", systemImage: "clock.badge.plus") {
@@ -106,10 +131,24 @@ struct VideoGridView: View {
             }
         }
         .overlay { placeholder }
-        .animation(TwinMotion.fade, value: presenter.items.isEmpty)
+        .animation(TwinMotion.fade, value: visibleItems.isEmpty)
         .overlay(alignment: .bottomTrailing) { refreshButton }
         .twinToast(toasts)
         .task(id: ObjectIdentifier(presenter)) { presenter.loadIfNeeded() }
+    }
+
+    private func localAction(_ item: VideoCardItem, id: String, kind: YouTubeLibrary.ListKind) -> some View {
+        let library = YouTubeLibrary.shared
+        let added = library.contains(id, in: kind)
+        let name = kind == .star ? "本机收藏" : "本机稍后观看"
+        let title = added ? "移出\(name)" : "加入\(name)"
+        return Button(title, systemImage: kind == .star ? (added ? "star.slash" : "star") : (added ? "clock.badge.xmark" : "clock.badge.plus")) {
+            if !added {
+                library.remember(id: id, title: item.title, channel: item.authorName, channelID: item.channelID)
+            }
+            library.set(id, in: kind, enabled: !added)
+            toasts.show("已\(title)")
+        }
     }
 
     private static let topID = "grid-top"
@@ -134,15 +173,17 @@ struct VideoGridView: View {
 
     @ViewBuilder
     private var footer: some View {
-        if !presenter.items.isEmpty {
+        if !visibleItems.isEmpty {
             switch presenter.state {
             case .error(let message):
                 retry(message)
             default:
                 if presenter.reachedEnd {
                     Text("没有更多了").font(TwinFont.meta).foregroundStyle(TwinTheme.fontGrey)
-                } else {
+                } else if presenter.requesting {
                     ProgressView().controlSize(.small)
+                } else {
+                    Button("加载更多") { presenter.requestData() }.buttonStyle(.bordered)
                 }
             }
         }
@@ -150,21 +191,31 @@ struct VideoGridView: View {
 
     @ViewBuilder
     private var placeholder: some View {
-        if presenter.items.isEmpty {
+        if visibleItems.isEmpty {
             switch presenter.state {
             case .idle, .loading:
                 TwinSkeletonGrid().transition(.opacity)
             case .error(let message):
                 retry(message)
             case .loaded:
-                TwinEmptyState(message: "暂无内容")
+                if presenter.requesting {
+                    TwinSkeletonGrid().transition(.opacity)
+                } else {
+                    let message = presenter.notice ?? presenter.emptyMessage
+                        ?? (presenter.items.isEmpty ? "暂无内容" : "本页内容已被过滤")
+                    if presenter.reachedEnd {
+                        TwinEmptyState(message: message)
+                    } else {
+                        TwinEmptyState(message: message, actionTitle: "继续加载") { presenter.requestData() }
+                    }
+                }
             }
         }
     }
 
     private func retry(_ message: String) -> some View {
         TwinEmptyState(
-            systemImage: "exclamationmark.triangle", message: message, actionTitle: tr("wiliwili/home/common/refresh")
-        ) { presenter.requestData(refresh: presenter.items.isEmpty) }
+            systemImage: "exclamationmark.triangle", message: message, actionTitle: "重试"
+        ) { presenter.retry() }
     }
 }

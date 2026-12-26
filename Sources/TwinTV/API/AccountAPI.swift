@@ -40,9 +40,6 @@ extension BiliAPI {
     static let qrLoginInfoV2 = passBase + "/x/passport-login/web/qrcode/poll"
     static let myInfo = apiBase + "/x/space/myinfo"
 
-    /// 上游 `BILIBILI_APP_KEY`，轮询登录时放在 Cookie 里。
-    static let appKey = "aa1e74ee4874176e"
-
     /// 获取登录二维码，对应上游 `get_login_url_v2`：返回二维码内容与轮询用的 key。
     static func getLoginURL() async throws -> (url: String, key: String) {
         struct Token: Decodable, Sendable {
@@ -60,8 +57,7 @@ extension BiliAPI {
         let (data, response) = try await BiliHTTP.shared.getRaw(
             qrLoginInfoV2, [("qrcode_key", key), ("source", "main_electron_pc")],
             cookieOverride: [
-                "appkey": appKey, "mobi_app": "pc_electron", "device": "mac", "innersign": "0", "buvid3": uuid,
-                "device_id": deviceID, "device_name": Host.current().localizedName ?? "Mac",
+                "buvid3": uuid, "device_id": deviceID, "device_name": "Mac",
             ])
         struct Poll: Decodable { struct D: Decodable { let code: Int; let message: String? }; let data: D }
         guard let poll = try? JSONDecoder().decode(Poll.self, from: data) else {
@@ -71,14 +67,15 @@ extension BiliAPI {
         case 0:
             var cookies: [String: String] = ["_uuid": uuid, "buvid3": CookieStore.randomHex(32)]
             let headers = response.allHeaderFields as? [String: String] ?? [:]
-            for cookie in HTTPCookie.cookies(withResponseHeaderFields: headers, for: response.url!) {
+            guard let url = response.url, BiliHTTP.trusts(url) else { return .error("登录响应无效。") }
+            for cookie in HTTPCookie.cookies(withResponseHeaderFields: headers, for: url) {
                 cookies[cookie.name] = cookie.value
             }
             return .success(cookies)
         case 86101: return .needScan
         case 86090: return .needConfirm
         case 86038: return .expired
-        default: return .error(poll.data.message ?? "\(poll.data.code)")
+        default: return .error("登录确认失败，请刷新二维码。")
         }
     }
 

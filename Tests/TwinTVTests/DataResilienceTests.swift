@@ -348,6 +348,130 @@ private func makeStubSession() -> URLSession {
         #expect(ResilienceStubProtocol.attemptCount(for: host) == 5)
     }
 
+    @Test("缓存键区分值中的分隔符，参数顺序不影响键")
+    func cacheKeyBoundaries() {
+        let base = "https://api.test/cards"
+        let injected = ResponseCache.cacheKey(url: base, parameters: [("a", "1&b=2")])
+        let ordered = ResponseCache.cacheKey(url: base, parameters: [("a", "1"), ("b", "2")])
+        #expect(ordered == ResponseCache.cacheKey(url: base, parameters: [("b", "2"), ("a", "1")]))
+        #expect(injected != ordered)
+        #expect(ResponseCache.cacheKey(url: base, parameters: [("q", "x#scope=42")]) !=
+            ResponseCache.cacheKey(url: base, parameters: [("q", "x")], scope: "42"))
+        #expect(ResponseCache.cacheKey(url: base, scope: "a#b").hasSuffix("#scope=a%23b"))
+    }
+
+    @Test("禁止把登录信息转发到外部站点或非标准端口，拒绝迟到的旧账号写入")
+    func requestScopeAndOrigin() async throws {
+        let host = "scope-\(UUID().uuidString.lowercased()).bilibili.com"
+        defer { ResilienceStubProtocol.unregister(host: host) }
+        ResilienceStubProtocol.register(host: host) { request, attempt in
+            let hasCookie = request.value(forHTTPHeaderField: "Cookie")?.contains("SESSDATA=") == true
+            return .success((200, [:], Data(#"{"code":0,"data":"\#(attempt)-\#(hasCookie)"}"#.utf8)))
+        }
+        let http = BiliHTTP(session: makeStubSession(), retryPolicy: .none)
+        await http.cookies.replace(with: ["SESSDATA": "mock", "bili_jct": "account-a", "DedeUserID": "41"])
+        let oldSession = await http.cookies.snapshot()
+        let url = "https://\(host)/cards"
+        let first: String = try await http.getResult(url, cacheTTL: 60)
+        #expect(first == "1-true")
+        let anonymous: String = try await http.getResult("https://\(host):8443/cards",
+                                                         headers: ["coOkie": "SESSDATA=override"])
+        #expect(anonymous == "2-false")
+        await http.cookies.resetToAnonymous()
+        let guest: String = try await http.getResult(url, cacheTTL: 60)
+        #expect(guest == "3-false")
+        await http.cookies.replace(with: ["SESSDATA": "mock2", "bili_jct": "account-b", "DedeUserID": "42"])
+        await http.cookies.set(["buvid4": "old"], generation: oldSession.generation)
+        #expect(await http.cookies.value("buvid4") == nil)
+        await #expect(throws: CancellationError.self) {
+            _ = try await http.getRaw(url, generation: oldSession.generation)
+        }
+        await #expect(throws: CancellationError.self) {
+            try await http.postForm(url, [("csrf", "account-a")])
+        }
+        #expect(ResilienceStubProtocol.attemptCount(for: host) == 3)
+        let current: String = try await http.getResult(url, cacheTTL: 60)
+        #expect(current == "4-true")
+    }
+
+    @Test("同源跳转只接受相同协议、主机与端口")
+    func authenticatedRedirectGuard() async throws {
+        let origin = URL(string: "https://api.bilibili.com/a")!
+        let session = makeStubSession()
+        defer { session.invalidateAndCancel() }
+        let task = session.dataTask(with: origin)
+        defer { task.cancel() }
+        let response = HTTPURLResponse(url: origin, statusCode: 302, httpVersion: nil, headerFields: nil)!
+        let delegate = NetClient.SameOrigin()
+        for (url, expected) in [("https://api.bilibili.com/b", true), ("https://example.org/", false),
+                                ("http://api.bilibili.com/", false), ("https://api.bilibili.com:8181/", false)] {
+            let result = await delegate.urlSession(session, task: task, willPerformHTTPRedirection: response,
+                                                  newRequest: URLRequest(url: URL(string: url)!))
+            #expect((result != nil) == expected)
+        }
+    }
+
+    @Test("续传核对真实字节范围，服务器忽略 Range 时从头写，416 需验证总长")
+    func downloadRangeIntegrity() async throws {
+        let host = "partial-\(UUID().uuidString.lowercased()).test"
+        defer { ResilienceStubProtocol.unregister(host: host) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("TwinTV-Range-\(UUID())")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let partial = folder.appendingPathComponent("part")
+        let config = NetClient.configuration(.download)
+        config.protocolClasses = [ResilienceStubProtocol.self]
+        ResilienceStubProtocol.register(host: host) { request, _ in
+            let range = request.value(forHTTPHeaderField: "Range")
+            if request.url?.path == "/restart" { return .success((200, ["Content-Length": "3"], Data("xyz".utf8))) }
+            if request.url?.path == "/stale", range != nil {
+                return .success((416, ["Content-Range": "bytes */2"], Data()))
+            }
+            if request.url?.path == "/stale" { return .success((200, ["Content-Length": "2"], Data("ok".utf8))) }
+            guard range == "bytes=3-" else { return .failure(URLError(.badURL)) }
+            switch request.url?.path {
+            case "/complete":
+                return .success((416, ["Content-Range": "bytes */3"], Data()))
+            case "/cut":
+                return .success((206, ["Content-Range": "bytes 3-5/6", "Content-Length": "3"], Data("d".utf8)))
+            case "/invalid":
+                return .success((200, ["Content-Type": "text/html"], Data("error screen".utf8)))
+            default:
+                return .success((206, ["Content-Range": "bytes 3-5/6", "Content-Length": "3"], Data("def".utf8)))
+            }
+        }
+        @Sendable func run(_ route: String, available: Int64 = 1_000) async throws {
+            try Data("abc".utf8).write(to: partial)
+            let request = URLRequest(url: URL(string: "https://\(host)/\(route)")!)
+            try await RangeDownload.run(request, to: partial, configuration: config, freeSpace: { _ in available }) { _, _ in }
+        }
+        for (route, expected) in [("continue", "abcdef"), ("restart", "xyz"), ("complete", "abc"), ("stale", "ok")] {
+            try await run(route)
+            #expect(try Data(contentsOf: partial) == Data(expected.utf8))
+        }
+        await #expect(throws: DownloadSpace.Full.self) { try await run("continue", available: 2) }
+        #expect(try Data(contentsOf: partial) == Data("abc".utf8))
+        await #expect(throws: DownloadManager.DownloadError.self) { try await run("invalid") }
+        #expect(try Data(contentsOf: partial) == Data("abc".utf8))
+        await #expect(throws: (any Error).self) { try await run("cut") }
+        #expect(try Data(contentsOf: partial) == Data("abcd".utf8))
+    }
+
+    @Test("拒绝错误起点、总长、区间和无证据的 416")
+    func rangeHeaders() throws {
+        let url = URL(string: "https://media.test/file")!
+        for (status, invalid) in [(206, "bytes 4-5/6"), (206, "bytes 3-6/6"), (416, "bytes */1"),
+                                  (416, ""), (206, "bytes 3-4/*"), (206, "bytes 3-5/6")] {
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil,
+                headerFields: ["Content-Range": invalid, "Content-Length": "2"])!
+            #expect(throws: DownloadResponse.InvalidRange.self) {
+                try DownloadResponse.parse(response, existing: 3)
+            }
+        }
+        #expect(DownloadSpace.sum(Int64.max, 3) == Int64.max)
+        #expect(DownloadSpace.message(for: CocoaError(.fileWriteOutOfSpace)).contains("空间不足"))
+    }
+
     // MARK: - 4. AtomicJSONStore & Store Corruption Recovery
 
     @Test("AtomicJSONStore 原子写盘、损坏文件备份（最多 1 份）并干净恢复默认值")

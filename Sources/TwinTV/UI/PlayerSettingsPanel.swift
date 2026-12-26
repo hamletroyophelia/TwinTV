@@ -207,7 +207,7 @@ struct PlayerSettingsPanel: View {
     }
 }
 
-/// 播放器内字幕样式设置面板（B 站与 YouTube 播放器共用，直接同步 `FontSettings` 持久化键）。
+/// 播放器内字幕样式设置面板（适用于哔哩哔哩，直接同步 `FontSettings` 持久化键）。
 struct SubtitleSettingsPane: View {
     var accent: Color = TwinTheme.bilibili
     var tracks: [PlaybackMediaTrack] = []

@@ -655,7 +655,7 @@ enum LyricsService {
     }
 }
 
-/// YouTube TimedText（JSON3）解析与双语字幕拉取（原文 + 中文译文并行获取并时间对齐）。
+/// 离线 JSON3 字幕解析。在线播放的字幕由 YouTube 官方播放器提供。
 enum YouTubeTimedText {
     private struct JSON3Payload: Decodable {
         struct Event: Decodable {
@@ -686,48 +686,5 @@ enum YouTubeTimedText {
             out.append((from, from + dur, text))
         }
         return out
-    }
-
-    static func fetchTrack(videoID: String, lang: String, translateTo: String? = nil) async -> SubtitleTrack? {
-        guard !videoID.isEmpty, !lang.isEmpty else { return nil }
-        var components = URLComponents(string: "https://www.youtube.com/api/timedtext")
-        var items = [
-            URLQueryItem(name: "v", value: videoID),
-            URLQueryItem(name: "lang", value: lang),
-            URLQueryItem(name: "fmt", value: "json3"),
-        ]
-        if let translateTo, !translateTo.isEmpty {
-            items.append(URLQueryItem(name: "tlang", value: translateTo))
-        }
-        components?.queryItems = items
-        guard let url = components?.url else { return nil }
-        var request = URLRequest(url: url)
-        request.timeoutInterval = 8
-        guard let (data, _) = await NetClient.fetch(request) else { return nil }
-        let lines = parseJSON3(data)
-        guard !lines.isEmpty else { return nil }
-        return SubtitleTrack(name: translateTo ?? lang, language: translateTo ?? lang, lines: lines)
-    }
-
-    /// 获取 YouTube 双语字幕文档（原文轨 + 中文译文轨并行拉取并对齐）。
-    static func fetchBilingual(
-        videoID: String,
-        primaryLang: String,
-        nativeZhLang: String? = nil,
-        targetLang: String = "zh-Hans"
-    ) async -> LyricsDocument? {
-        async let primaryTask = fetchTrack(videoID: videoID, lang: primaryLang)
-        async let secondaryTask: SubtitleTrack? = {
-            if let zh = nativeZhLang, !zh.isEmpty, zh != primaryLang {
-                return await fetchTrack(videoID: videoID, lang: zh)
-            }
-            if !primaryLang.hasPrefix("zh") {
-                return await fetchTrack(videoID: videoID, lang: primaryLang, translateTo: targetLang)
-            }
-            return nil
-        }()
-        guard let primary = await primaryTask else { return nil }
-        let secondary = await secondaryTask
-        return LyricsDocument.fromSubtitles(primary: primary, secondary: secondary)
     }
 }

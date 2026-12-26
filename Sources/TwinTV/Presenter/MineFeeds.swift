@@ -3,23 +3,14 @@ import Foundation
 // “我的”页面各列表的 presenter，移植自 wiliwili `presenter/mine_history.cpp`、`mine_later.cpp`、
 // `mine_collection.cpp`、`mine_bangumi.cpp`。都复用 `FeedPresenter` 的分页、去重与错误处理。
 
-/// 历史记录的游标在两次请求之间保留；刷新（第 1 页）时清零。只在 FeedPresenter 串行的请求里访问。
-private actor HistoryCursorBox {
-    var cursor = HistoryCursor()
-    func reset() { cursor = HistoryCursor() }
-    func update(_ c: HistoryCursor) { cursor = c }
-}
-
 extension FeedPresenter {
     /// 历史记录：按 (max, view_at, business) 游标翻页，返回空列表即到底。
     static func history() -> FeedPresenter {
-        let box = HistoryCursorBox()
-        return FeedPresenter(unfiltered: true) { page, _ in
-            if page == 1 { await box.reset() }
-            let result = try await BiliAPI.getHistory(cursor: await box.cursor)
-            await box.update(result.cursor)
+        FeedPresenter(unfiltered: true) { page, _, cursor in
+            let result = try await BiliAPI.getHistory(cursor: cursor.history ?? HistoryCursor())
             let items = result.list.enumerated().map { VideoCardItem(history: $0.element, index: page * 1000 + $0.offset) }
-            return FeedPage(items: items, noMore: result.list.isEmpty)
+            return FeedPage(items: items, noMore: result.list.isEmpty || result.cursor == cursor.history,
+                            next: .init(history: result.cursor))
         }
     }
 

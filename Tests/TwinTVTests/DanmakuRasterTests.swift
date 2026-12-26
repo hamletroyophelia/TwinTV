@@ -1,3 +1,4 @@
+import AVFoundation
 import AppKit
 import Testing
 @testable import TwinTV
@@ -53,5 +54,44 @@ import Testing
         #expect(view.activeCount > 0)
         #expect(view.rasterizer.drawCount == view.activeCount)
         #expect(view.rasterizer.drawCount < 100)
+    }
+
+    @Test func displayLinkIdlesWhenDetachedPausedOrHidden() {
+        let view = DanmakuOverlayView(frame: NSRect(x: 0, y: 0, width: 800, height: 450))
+        // 无弹幕时不跑
+        #expect(!view.shouldRunDisplayLink)
+
+        // 有弹幕但既无 clock 也无 player 时不跑（防止卸载播放器后 DisplayLink 空转）
+        view.setItems([DanmakuItem(live: "测试弹幕", time: 1, color: 0xFFFFFF)])
+        #expect(!view.shouldRunDisplayLink)
+
+        // 挂上暂停状态的 AVPlayer 时不跑
+        let player = AVPlayer()
+        view.player = player
+        #expect(!view.shouldRunDisplayLink)
+
+        // 直播 clock 驱动时运行；视图隐藏时立刻冻结
+        view.clock = { 1.0 }
+        #expect(view.shouldRunDisplayLink)
+        view.isHidden = true
+        #expect(!view.shouldRunDisplayLink)
+        view.isHidden = false
+        view.clock = nil
+        #expect(!view.shouldRunDisplayLink)
+    }
+
+    @Test func cacheRespectsCountLimitAndStyleSnapshot() {
+        let r = DanmakuRasterizer(byteLimit: 64 << 20, countLimit: 12)
+        let style = DanmakuRasterizer.Style(fontFamily: "", strokeWidth: 2.0, shadow: true)
+        for i in 0..<40 {
+            let item = DanmakuItem(live: "短弹幕 \(i)", time: 0, color: 0xFFFFFF)
+            let size = r.measure(item, base: 20, style: style)
+            let raster = r.raster(item, base: 20, scale: 2, measuredSize: size, style: style)
+            #expect(raster.size == size)
+        }
+        let kept = (0..<40).filter {
+            r.cached(DanmakuItem(live: "短弹幕 \($0)", time: 0, color: 0xFFFFFF), base: 20, scale: 2, style: style) != nil
+        }
+        #expect(kept.count <= 12)
     }
 }

@@ -311,6 +311,16 @@ struct PlayerView: NSViewRepresentable {
         }
         var liveQualityMenu: AnyView?
         var onGoLive: (() -> Void)?
+        var onCloseAction: (() -> Void)?
+        var onOpenSettingsAction: (() -> Void)?
+        var onShowPlaylistAction: (() -> Void)?
+        var lastStreamID: ObjectIdentifier?
+        var lastHasClose = false
+        var lastHasOpenSettings = false
+        var lastHasShowPlaylist = false
+        var lastHasGoLive = false
+        var lastHasLiveQualityMenu = false
+        var lastDanmakuOn = false
 
         /// 订阅菜单栏的播放命令；只有当前播放中的播放器（PlaybackCenter 的拥有者所在窗口为主窗口）响应。
         /// 低电量 / 发热让画质增强（AI 增强或 Anime4K）自动暂停或恢复时，在控制条上方说一声。
@@ -614,11 +624,21 @@ struct PlayerView: NSViewRepresentable {
         context.coordinator.playerView = view
         context.coordinator.pictureInPictureHost = container.pictureInPictureHost
         context.coordinator.sourcePlayer = player
-        context.coordinator.controls.attach(player)
+        context.coordinator.controls.attach(player, live: onGoLive != nil)
         context.coordinator.danmakuItems = danmaku
         context.coordinator.stream = stream
         context.coordinator.onGoLive = onGoLive
+        context.coordinator.onCloseAction = onClose
+        context.coordinator.onOpenSettingsAction = onOpenSettings
+        context.coordinator.onShowPlaylistAction = onShowPlaylist
         context.coordinator.liveQualityMenu = liveQualityMenu
+        context.coordinator.lastStreamID = stream.map(ObjectIdentifier.init)
+        context.coordinator.lastHasClose = onClose != nil
+        context.coordinator.lastHasOpenSettings = onOpenSettings != nil
+        context.coordinator.lastHasShowPlaylist = onShowPlaylist != nil
+        context.coordinator.lastHasGoLive = onGoLive != nil
+        context.coordinator.lastHasLiveQualityMenu = liveQualityMenu != nil
+        context.coordinator.lastDanmakuOn = danmakuOn
         context.coordinator.controls.snapshotTitle = title
         context.coordinator.controls.danmakuLayerProvider = { [weak coordinator = context.coordinator] in
             guard let overlay = coordinator?.overlay, !overlay.isHidden else { return nil }
@@ -800,25 +820,58 @@ struct PlayerView: NSViewRepresentable {
         if view.player !== player {
             view.player = player
             context.coordinator.sourcePlayer = player
-            context.coordinator.controls.attach(player)
         }
+        context.coordinator.controls.attach(player, live: onGoLive != nil)
         if context.coordinator.version != danmakuVersion {
             context.coordinator.version = danmakuVersion
             context.coordinator.danmakuItems = danmaku
             context.coordinator.overlay.player = player
             context.coordinator.overlay.setItems(danmaku)
         }
-        context.coordinator.topHost?.rootView = topBar(coordinator: context.coordinator)
-        context.coordinator.topLeadingHost?.rootView = topLeadingControls(
-            coordinator: context.coordinator)
-        context.coordinator.toolbarHost?.rootView = controlsView(
-            for: view, coordinator: context.coordinator)
-        context.coordinator.utilityHost?.rootView = utilityView(coordinator: context.coordinator)
         let coordinator = context.coordinator
+        let streamID = stream.map(ObjectIdentifier.init)
+        let hasClose = onClose != nil
+        let hasOpenSettings = onOpenSettings != nil
+        let hasShowPlaylist = onShowPlaylist != nil
+        let hasGoLive = onGoLive != nil
+        let hasLiveQualityMenu = liveQualityMenu != nil
+
         coordinator.stream = stream
         coordinator.onGoLive = onGoLive
+        coordinator.onCloseAction = onClose
+        coordinator.onOpenSettingsAction = onOpenSettings
+        coordinator.onShowPlaylistAction = onShowPlaylist
         coordinator.liveQualityMenu = liveQualityMenu
         coordinator.controls.snapshotTitle = title
+
+        // 仅在对应浮层的结构性输入确实变化时才重建 NSHostingView.rootView，避免父视图任意重绘时反复重排 4 套 Liquid Glass 浮层。
+        if coordinator.title != title || coordinator.status != status {
+            coordinator.topHost?.rootView = topBar(coordinator: coordinator)
+        }
+        if coordinator.lastHasClose != hasClose {
+            coordinator.lastHasClose = hasClose
+            coordinator.topLeadingHost?.rootView = topLeadingControls(coordinator: coordinator)
+        }
+        if coordinator.lastStreamID != streamID
+            || coordinator.lastHasGoLive != hasGoLive
+            || coordinator.lastHasLiveQualityMenu != hasLiveQualityMenu
+            || hasLiveQualityMenu
+            || coordinator.lastDanmakuOn != danmakuOn
+        {
+            coordinator.lastHasGoLive = hasGoLive
+            coordinator.lastHasLiveQualityMenu = hasLiveQualityMenu
+            coordinator.lastDanmakuOn = danmakuOn
+            coordinator.toolbarHost?.rootView = controlsView(for: view, coordinator: coordinator)
+        }
+        if coordinator.lastStreamID != streamID
+            || coordinator.lastHasOpenSettings != hasOpenSettings
+            || coordinator.lastHasShowPlaylist != hasShowPlaylist
+        {
+            coordinator.lastHasOpenSettings = hasOpenSettings
+            coordinator.lastHasShowPlaylist = hasShowPlaylist
+            coordinator.utilityHost?.rootView = utilityView(coordinator: coordinator)
+        }
+        coordinator.lastStreamID = streamID
         coordinator.toggleFullScreenAction = { [weak coordinator] in
             coordinator?.toggleFullScreen(
                 player: player, danmakuOn: $danmakuOn, title: title, status: status,
@@ -850,34 +903,27 @@ struct PlayerView: NSViewRepresentable {
             model: coordinator.controls,
             danmakuOn: $danmakuOn,
             onToggleFullScreen: { [weak coordinator] in
-                coordinator?.toggleFullScreen(
-                    player: player,
-                    danmakuOn: $danmakuOn,
-                    title: title,
-                    status: status,
-                    onOpenSettings: onOpenSettings,
-                    onShowPlaylist: onShowPlaylist)
+                coordinator?.toggleFullScreenAction?()
             },
-            onOpenSettings: onOpenSettings,
-            onShowPlaylist: onShowPlaylist,
+            onOpenSettings: onOpenSettings == nil ? nil : { [weak coordinator] in coordinator?.onOpenSettingsAction?() },
+            onShowPlaylist: onShowPlaylist == nil ? nil : { [weak coordinator] in coordinator?.onShowPlaylistAction?() },
             stream: stream,
             onDrag: { [weak coordinator] in coordinator?.barLayout.drag($0) },
             onDragEnded: { [weak coordinator] in coordinator?.barLayout.endDrag() },
             onResetPosition: { [weak coordinator] in coordinator?.barLayout.reset() },
-            onGoLive: onGoLive,
+            onGoLive: onGoLive == nil ? nil : { [weak coordinator] in coordinator?.onGoLive?() },
             liveQualityMenu: liveQualityMenu,
             chromeScale: coordinator.chromeScale)
     }
 
     private func topLeadingControls(coordinator: Coordinator) -> PlayerTopLeadingControls {
         // 全屏里的返回只退出全屏。页面上的返回交给播放页（收成小窗），不要在退出全屏的同时把视频收起来。
-        let onBack: (() -> Void)? = onClose.map { close in
-            {
-                if coordinator.controls.fullScreenActive {
-                    coordinator.leaveFullScreen()
-                } else {
-                    close()
-                }
+        let onBack: (() -> Void)? = onClose == nil ? nil : { [weak coordinator] in
+            guard let coordinator else { return }
+            if coordinator.controls.fullScreenActive {
+                coordinator.leaveFullScreen()
+            } else {
+                coordinator.onCloseAction?()
             }
         }
         return PlayerTopLeadingControls(
@@ -890,8 +936,8 @@ struct PlayerView: NSViewRepresentable {
     private func utilityView(coordinator: Coordinator) -> PlayerUtilityBar {
         PlayerUtilityBar(
             model: coordinator.controls,
-            onOpenSettings: onOpenSettings,
-            onShowPlaylist: onShowPlaylist,
+            onOpenSettings: onOpenSettings == nil ? nil : { [weak coordinator] in coordinator?.onOpenSettingsAction?() },
+            onShowPlaylist: onShowPlaylist == nil ? nil : { [weak coordinator] in coordinator?.onShowPlaylistAction?() },
             stream: stream,
             chromeScale: coordinator.chromeScale)
     }

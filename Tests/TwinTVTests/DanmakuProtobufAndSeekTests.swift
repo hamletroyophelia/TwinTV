@@ -185,50 +185,12 @@ struct DanmakuProtobufAndSeekTests {
         #expect(peakHeat.label == "弹幕高能")
     }
 
-    @Test("YouTubeAPI.parseWatchInfo 正确解析高频播放曲线（Most Replayed）")
-    func parseYouTubeMostReplayedCurve() throws {
-        let json: [String: Any] = [
-            "playerOverlays": [
-                "playerOverlayRenderer": [
-                    "decoratedPlayerBarRenderer": [
-                        "decoratedPlayerBarRenderer": [
-                            "playerBar": [
-                                "multiMarkersPlayerBarRenderer": [
-                                    "markersMap": [
-                                        [
-                                            "key": "HEATSEEKER",
-                                            "value": [
-                                                "heatmap": [
-                                                    "heatmapRenderer": [
-                                                        "heatMarkers": [
-                                                            ["heatMarkerRenderer": ["timeRangeStartMillis": 20000, "heatMarkerIntensityScoreNormalized": 0.4]],
-                                                            ["heatMarkerRenderer": ["timeRangeStartMillis": 0, "heatMarkerIntensityScoreNormalized": 0.2]],
-                                                            ["heatMarkerRenderer": ["timeRangeStartMillis": 10000, "heatMarkerIntensityScoreNormalized": 0.8]],
-                                                            ["heatMarkerRenderer": ["timeRangeStartMillis": 30000, "heatMarkerIntensityScoreNormalized": 1.0]],
-                                                            ["heatMarkerRenderer": ["timeRangeStartMillis": 40000, "heatMarkerIntensityScoreNormalized": 0.5]],
-                                                        ]
-                                                    ]
-                                                ]
-                                            ]
-                                        ]
-                                    ]
-                                ]
-                            ]
-                        ]
-                    ]
-                ]
-            ]
-        ]
-        let info = YouTubeAPI.parseWatchInfo(json, videoID: "dQw4w9WgXcQ")
-        #expect(info.mostReplayed.count == 5)
-        #expect(abs(info.mostReplayed[0] - 0.2) < 0.001)
-        #expect(abs(info.mostReplayed[3] - 1.0) < 0.001)
-
-        var extras = SeekBarExtras()
-        extras.replayCurve = info.mostReplayed
-        let heat = try #require(extras.heatIntensity(at: 30.0, duration: 40.0))
-        #expect(heat.label == "高频播放")
-        #expect(heat.score >= 0.99)
+    @Test("YouTube 仅解析说明中明确给出的公开章节，略过时间倒退和无效时间")
+    func parseYouTubeChapters() {
+        let chapters = YouTubeAPI.chapters(from: "0:00 开场\n01:25 测试\n0:02 重复\n09:67 无效\n1:02:03 结束")
+        #expect(chapters.map(\.start) == [0,85,3723])
+        #expect(chapters.map(\.title) == ["开场","测试","结束"])
+        #expect(YouTubeAPI.chapters(from: "description only").isEmpty)
     }
 
     @Test("PlaybackSession.chooseCodec 同档画质优先选择编码效率更高的 HEVC 而非压缩感更重的 AVC")

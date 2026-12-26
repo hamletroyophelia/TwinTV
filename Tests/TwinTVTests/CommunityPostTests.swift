@@ -119,182 +119,25 @@ struct CommunityPostTests {
         #expect(fwd.videoAttachment?.title == "演示视频")
     }
 
-    @Test("YouTubeAPI 解析社区多图帖子、投票帖、附带视频与分页 continuation")
-    func parseYouTubeCommunityPosts() {
-        let json: [String: Any] = [
-            "contents": [
-                "items": [
-                    [
-                        "backstagePostRenderer": [
-                            "postId": "UgkxMultiImg1",
-                            "authorText": ["runs": [["text": "Tech Channel"]]],
-                            "authorThumbnail": [
-                                "thumbnails": [["url": "https://yt3.ggpht.com/avatar=s88", "width": 88, "height": 88]],
-                            ],
-                            "authorEndpoint": ["browseEndpoint": ["browseId": "UC123456"]],
-                            "publishedTimeText": ["runs": [["text": "2 days ago"]]],
-                            "contentText": ["runs": [["text": "New desk setup! "], ["text": "#setup"]]],
-                            "voteCount": ["simpleText": "1.5K"],
-                            "actionButtons": [
-                                "commentActionButtonsRenderer": [
-                                    "replyButton": [
-                                        "buttonRenderer": [
-                                            "text": ["simpleText": "88"],
-                                            "navigationEndpoint": [
-                                                "browseEndpoint": [
-                                                    "browseId": "FEpost_detail",
-                                                    "params": "POST_PARAMS_XYZ",
-                                                ],
-                                            ],
-                                        ],
-                                    ],
-                                ],
-                            ],
-                            "backstageAttachment": [
-                                "postMultiImageRenderer": [
-                                    "images": [
-                                        [
-                                            "backstageImageRenderer": [
-                                                "image": [
-                                                    "thumbnails": [
-                                                        ["url": "https://yt3.ggpht.com/img1-small", "width": 320, "height": 200],
-                                                        ["url": "https://yt3.ggpht.com/img1-large", "width": 1600, "height": 1000],
-                                                    ],
-                                                ],
-                                            ],
-                                        ],
-                                        [
-                                            "backstageImageRenderer": [
-                                                "image": [
-                                                    "thumbnails": [
-                                                        ["url": "https://yt3.ggpht.com/img2-large", "width": 1200, "height": 900],
-                                                    ],
-                                                ],
-                                            ],
-                                        ],
-                                    ],
-                                ],
-                            ],
-                        ],
-                    ],
-                    [
-                        "backstagePostRenderer": [
-                            "postId": "UgkxPoll2",
-                            "authorText": ["simpleText": "Maker Lab"],
-                            "publishedTimeText": ["simpleText": "5 hours ago"],
-                            "contentText": ["simpleText": "Next video topic?"],
-                            "backstageAttachment": [
-                                "pollRenderer": [
-                                    "choices": [
-                                        ["text": ["runs": [["text": "Swift 6"]]]],
-                                        ["text": ["runs": [["text": "Metal Shaders"]]]],
-                                    ],
-                                ],
-                            ],
-                        ],
-                    ],
-                    [
-                        "continuationItemRenderer": [
-                            "continuationEndpoint": [
-                                "continuationCommand": ["token": "NEXT_POST_TOKEN_99"],
-                            ],
-                        ],
-                    ],
-                ],
-            ],
-        ]
-
-        let page = YouTubeAPI.parseCommunityPosts(json, fallbackChannelID: "UCfallback")
-        #expect(page.hasMore == true)
-        #expect(page.nextCursor == "NEXT_POST_TOKEN_99")
-        #expect(page.items.count == 2)
-
-        let multi = page.items[0]
-        #expect(multi.id == "yt-post-UgkxMultiImg1")
-        #expect(multi.platform == .youtube)
-        #expect(multi.authorName == "Tech Channel")
-        #expect(multi.authorID == "UC123456")
-        #expect(multi.text == "New desk setup! #setup")
-        #expect(multi.images.count == 2)
-        #expect(multi.images[0].absoluteString == "https://yt3.ggpht.com/img1-large")
-        #expect(multi.images[1].absoluteString == "https://yt3.ggpht.com/img2-large")
-        #expect(multi.likeText == "1.5K")
-        #expect(multi.commentText == "88")
-        #expect(multi.commentTarget == .youtube(postID: "UgkxMultiImg1", browseID: "FEpost_detail", params: "POST_PARAMS_XYZ"))
-
-        let poll = page.items[1]
-        #expect(poll.id == "yt-post-UgkxPoll2")
-        #expect(poll.authorID == "UCfallback")
-        #expect(poll.pollChoices == ["Swift 6", "Metal Shaders"])
+    @Test("YouTube 受限功能只提供明确、固定目标的官网入口")
+    func communityUsesExplicitWebsiteLink() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/TwinTV")
+        let source = try String(contentsOf: root.appendingPathComponent("UI/YouTubeChannelView.swift"), encoding: .utf8)
+        #expect(source.contains("/posts"))
+        #expect(source.contains("YouTubeAccessNotice"))
+        let model = try String(contentsOf: root.appendingPathComponent("API/CommunityPostAPI.swift"), encoding: .utf8)
+        #expect(!model.contains("feedCommunityPosts") && !model.contains("youtubei"))
     }
 
-    @Test("YouTubeAPI.parsePostCommentsResponse 兼容新版 commentEntityPayload、旧版 commentRenderer 与分页")
-    func parseYouTubePostComments() {
-        let json: [String: Any] = [
-            "frameworkUpdates": [
-                "entityBatchUpdate": [
-                    "mutations": [
-                        [
-                            "payload": [
-                                "commentEntityPayload": [
-                                    "properties": [
-                                        "commentId": "c1",
-                                        "content": ["content": "Great post!"],
-                                        "publishedTime": "1 hour ago",
-                                    ],
-                                    "author": [
-                                        "displayName": "Alice",
-                                        "avatarThumbnailUrl": "https://yt3.ggpht.com/a.jpg",
-                                    ],
-                                    "toolbar": [
-                                        "likeCountNotliked": "42",
-                                        "replyCount": "3",
-                                    ],
-                                ],
-                            ],
-                        ],
-                    ],
-                ],
-            ],
-            "contents": [
-                "commentsHeaderRenderer": [
-                    "countText": ["simpleText": "120 Comments"],
-                ],
-                "items": [
-                    [
-                        "commentRenderer": [
-                            "commentId": "c2",
-                            "authorText": ["simpleText": "Bob"],
-                            "contentText": ["runs": [["text": "Legacy comment"]]],
-                            "publishedTimeText": ["simpleText": "2 hours ago"],
-                            "voteCount": ["simpleText": "7"],
-                        ],
-                    ],
-                    [
-                        "continuationItemRenderer": [
-                            "continuationEndpoint": [
-                                "continuationCommand": [
-                                    "token": "NEXT_CMT_TOKEN",
-                                    "request": "CONTINUATION_REQUEST_TYPE_BROWSE",
-                                ],
-                            ],
-                        ],
-                    ],
-                ],
-            ],
-        ]
-
-        let page = YouTubeAPI.parsePostCommentsResponse(json)
-        #expect(page.countText == "120 Comments")
-        #expect(page.nextContinuation == "NEXT_CMT_TOKEN")
-        #expect(page.nextUseBrowse == true)
-        #expect(page.comments.count == 2)
-        let byID = Dictionary(uniqueKeysWithValues: page.comments.map { ($0.id, $0) })
-        #expect(byID["c1"]?.author == "Alice")
-        #expect(byID["c1"]?.text == "Great post!")
-        #expect(byID["c1"]?.likes == "42")
-        #expect(byID["c2"]?.author == "Bob")
-        #expect(byID["c2"]?.text == "Legacy comment")
+    @Test("官方评论含原始文本、作者、点赞、回复数和分页信息")
+    func parseYouTubeThread() throws {
+        let data = Data(#"{"items":[{"snippet":{"topLevelComment":{"id":"c1","snippet":{"authorDisplayName":"Alice","authorProfileImageUrl":"https://example.com/a","textDisplay":"hello & 世界","publishedAt":"2026-01-02T12:00:00Z","likeCount":42}},"totalReplyCount":4}}],"nextPageToken":"n","pageInfo":{"totalResults":60}}"#.utf8)
+        let page = try YouTubeDataClient.decode(data, status: 200)
+        let item = try #require(page.items.first?.comment)
+        #expect(item.id == "c1" && item.author == "Alice" && item.avatar == "https://example.com/a")
+        #expect(item.text == "hello & 世界" && item.likes == "42" && item.replies == "4")
+        #expect(page.nextPageToken == "n" && page.pageInfo?.totalResults == 60)
     }
 
     @Test("BiliHTTP.validateEnvelope 放行 code=0 并对 -352/-101 抛 BiliError")
@@ -369,43 +212,17 @@ struct CommunityPostTests {
         #expect(presenter.items.count == 1)
     }
 
-    @Test("YouTubeAPI.parseCommunityPosts 忽略 header/showEngagementPanelEndpoint 里的 continuation token")
-    func parseYouTubePostsSkipsHeaderContinuation() {
-        let json: [String: Any] = [
-            "header": [
-                "pageHeaderRenderer": [
-                    "showEngagementPanelEndpoint": [
-                        "continuationItemRenderer": [
-                            "continuationEndpoint": [
-                                "continuationCommand": ["token": "WRONG_ABOUT_POPUP_TOKEN"],
-                            ],
-                        ],
-                    ],
-                ],
-            ],
-            "contents": [
-                "items": [
-                    [
-                        "backstagePostRenderer": [
-                            "postId": "UgkxRealPost",
-                            "authorText": ["simpleText": "MrBeast"],
-                            "contentText": ["simpleText": "Hello"],
-                        ],
-                    ],
-                    [
-                        "continuationItemRenderer": [
-                            "continuationEndpoint": [
-                                "continuationCommand": ["token": "REAL_POSTS_FEED_TOKEN"],
-                            ],
-                        ],
-                    ],
-                ],
-            ],
-        ]
-        for _ in 0..<20 {
-            let page = YouTubeAPI.parseCommunityPosts(json, fallbackChannelID: "UCX6OQ3DkcsbYNE6H8uQQuVA")
-            #expect(page.nextCursor == "REAL_POSTS_FEED_TOKEN")
-            #expect(page.items.count == 1)
+    @Test("评论关闭与配额错误不伪装成空列表，不回显响应中的凭据")
+    func commentAndQuotaErrors() {
+        for (reason, expected) in [("commentsDisabled", "关闭评论"), ("quotaExceeded", "配额")] {
+            let data = Data(#"{"error":{"message":"sensitive-body","errors":[{"reason":"\#(reason)"}]}}"#.utf8)
+            do {
+                _ = try YouTubeDataClient.decode(data, status: 403)
+                Issue.record("Expected API error")
+            } catch {
+                #expect(error.localizedDescription.contains(expected))
+                #expect(!error.localizedDescription.contains("sensitive-body"))
+            }
         }
     }
 }

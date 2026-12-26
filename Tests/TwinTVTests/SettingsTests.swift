@@ -18,4 +18,22 @@ struct SettingsTests {
         #expect(!source.contains("番剧、直播和 YouTube 不支持下载"))
         #expect(!source.contains("正在播放的视频会关闭"))
     }
+
+    @Test func platformModeDoesNotShowUnavailableSettings() {
+        let categories = SettingsView.Category.available(bilibili: false)
+        #expect(!categories.contains(.danmaku) && !categories.contains(.quality))
+        #expect(categories.contains(.storage) && categories.contains(.controls))
+        #expect(SettingsView.Category.available(bilibili: true) == SettingsView.Category.allCases)
+    }
+
+    @Test func firstUseNeedsCurrentNoticeAndOfflinePolicyIsReadable() throws {
+        #expect(TwinPrivacy.needsConsent(youtube: true, accepted: 0))
+        #expect(!TwinPrivacy.needsConsent(youtube: false, accepted: 0))
+        #expect(!TwinPrivacy.needsConsent(youtube: true, accepted: TwinPrivacy.version))
+        let notice = try #require(TwinPrivacy.document)
+        for item in ["YouTube API", TwinPrivacy.terms.absoluteString, TwinPrivacy.googlePrivacy.absoluteString,
+                     "security.google.com/settings/security/permissions", "github.com/hamletroyophelia/TwinTV/issues"] {
+            #expect(notice.contains(item))
+        }
+    }
 }

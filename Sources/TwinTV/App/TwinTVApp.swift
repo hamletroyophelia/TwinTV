@@ -13,8 +13,8 @@ struct TwinTVApp: App {
         // 同步到响应式全局状态：`TwinFont` 与 `TwinTheme` 会通知使用它们的视图原地重绘，不中断正在播放的视频。
         let _ = TwinTextScale.apply(setting: textSize)
         let _ = TwinThemeMode.apply(setting: appearance)
-        WindowGroup("双台") {
-            MainView()
+        WindowGroup("TwinTV") {
+            TwinTVLaunchView()
                 .font(systemFont.isEmpty ? nil : Font.custom(systemFont, size: TwinFont.Size.body))
                 .preferredColorScheme(GeneralSettings.colorScheme(for: appearance))
         }
@@ -33,6 +33,7 @@ struct TwinTVApp: App {
     }
 
     init() {
+        if CommandLine.arguments.dropFirst().elementsEqual(["--verify-installation"]) { InstallationCheck.run() }
         TwinTextScale.restore()
         TwinThemeMode.apply(setting: UserDefaults.standard.integer(forKey: GeneralSettings.appearanceKey))
         AppSettings.registerDefaults()
@@ -47,11 +48,9 @@ struct TwinTVApp: App {
         SponsorBlock.registerDefaults()
         MediaCache.registerDefaults()
         RenderGovernor.registerDefaults()
-        YouTubeDanmakuFeed.registerDefaults()
         RecTuning.registerDefaults()
         DownloadSettings.registerDefaults()
         HoldToSpeedMonitor.shared.install()
-        AccountModel.shared.restore()
     }
 }
 
@@ -67,6 +66,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         MainActor.assumeIsolated {
             PlaybackCenter.shared.stopAll()
+            DownloadManager.shared.flush()
+            BookmarkStore.shared.flush()
+            InterestStore.shared.flush()
         }
     }
 }

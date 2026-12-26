@@ -30,18 +30,6 @@ final class CommunityPostPresenter {
         }
     }
 
-    static func youtubeFeed() -> CommunityPostPresenter {
-        CommunityPostPresenter { cursor in
-            try await YouTubeAPI.feedCommunityPosts(continuation: cursor)
-        }
-    }
-
-    static func youtubeChannel(_ channelID: String) -> CommunityPostPresenter {
-        CommunityPostPresenter { cursor in
-            try await YouTubeAPI.channelPosts(channelID: channelID, continuation: cursor)
-        }
-    }
-
     func loadIfNeeded() {
         guard state == .idle else { return }
         requestData(refresh: true)
@@ -97,7 +85,7 @@ final class CommunityPostPresenter {
     }
 }
 
-/// B 站与 YouTube 共用的原生图文帖子浏览页：居中信息流卡片、1–9 图自适应网格（点开进原生大图查看器）、
+/// 原生图文帖子浏览页：居中信息流卡片、1–9 图自适应网格（点开进原生大图查看器）、
 /// 转发引用、投票选项、内嵌视频一键播放、以及自动避让小窗的刷新按钮。
 struct CommunityPostFeedView: View {
     let presenter: CommunityPostPresenter

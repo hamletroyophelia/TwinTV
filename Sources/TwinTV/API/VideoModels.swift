@@ -12,6 +12,12 @@ struct VideoPage: Decodable, Sendable, Hashable, Identifiable {
 
     var id: UInt64 { cid }
 
+    init(local item: DownloadItem, index: Int) {
+        cid = item.cid
+        page = item.sequence ?? index
+        part = item.part.isEmpty ? item.title : item.part
+    }
+
     enum CodingKeys: String, CodingKey { case cid, page, duration, part }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -55,6 +61,15 @@ struct VideoDetail: Decodable, Sendable, Hashable {
     var stat = VideoStat()
     var pages: [VideoPage] = []
     var tname = ""
+    init(local item: DownloadItem, series: [DownloadItem]) {
+        bvid = item.bvid
+        cid = item.cid
+        title = item.title
+        pic = item.cover
+        owner.name = item.author
+        pages = series.enumerated().map { VideoPage(local: $0.element, index: $0.offset + 1) }
+    }
+
     /// 所属的合集（没有时为 nil）。
     var ugcSeason: UgcSeason?
 

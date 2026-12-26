@@ -2,28 +2,20 @@ import Foundation
 import Testing
 @testable import TwinTV
 
-@Suite("YouTube 广告屏蔽与双平台空降助手测试")
+@Suite("YouTube 官方播放器与哔哩哔哩空降助手")
 struct AdBlockAndSponsorBlockTests {
-    @Test("YouTubeAdBlocker 内容拦截规则为有效 JSON 且准确区分广告与正常域名")
-    func adBlockerRulesAndHosts() throws {
-        let data = Data(YouTubeAdBlocker.contentRuleListJSON.utf8)
-        let rules = try #require(try JSONSerialization.jsonObject(with: data) as? [[String: Any]])
-        #expect(rules.count >= 5)
-        for rule in rules {
-            let trigger = try #require(rule["trigger"] as? [String: Any])
-            let action = try #require(rule["action"] as? [String: Any])
-            #expect((trigger["url-filter"] as? String)?.isEmpty == false)
-            #expect(action["type"] as? String == "block")
+    @Test("官方播放器使用独立 WebKit 会话和公开 API，保留原生控件")
+    func officialPlayerBoundary() throws {
+        let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/TwinTV")
+        let view = try String(contentsOf: source.appendingPathComponent("UI/YouTubeEmbedPlayer.swift"), encoding: .utf8)
+        let api = try String(contentsOf: source.appendingPathComponent("YouTube/YouTubeAPI.swift"), encoding: .utf8)
+        let page = try #require(YouTubeFrame.html(id: "AAAAAAAAAAA", start: 0, nonce: "review", language: "zh-CN", captions: false))
+        #expect(view.contains(".nonPersistent()") && view.contains("message.frameInfo.isMainFrame"))
+        #expect(page.contains("controls:1") && page.contains("YT.Player"))
+        for forbidden in ["WKContentRuleList", "addUserScript", "youtubei/v1", "BrowserCookieImporter", "SponsorBlock", "ad-showing"] {
+            #expect(!view.contains(forbidden) && !page.contains(forbidden) && !api.contains(forbidden))
         }
-
-        #expect(YouTubeAdBlocker.isAdHost("doubleclick.net"))
-        #expect(YouTubeAdBlocker.isAdHost("googleads.g.doubleclick.net"))
-        #expect(YouTubeAdBlocker.isAdHost("pagead2.googlesyndication.com"))
-        #expect(YouTubeAdBlocker.isAdHost("www.googleadservices.com"))
-
-        #expect(!YouTubeAdBlocker.isAdHost("www.youtube.com"))
-        #expect(!YouTubeAdBlocker.isAdHost("rr1---sn-abc.googlevideo.com"))
-        #expect(!YouTubeAdBlocker.isAdHost("i.ytimg.com"))
     }
 
     @Test("SponsorBlock.parseVideoData 同时支持 B 站分 P 过滤、YouTube 片段与高能空降点")

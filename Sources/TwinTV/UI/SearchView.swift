@@ -4,6 +4,15 @@ import SwiftUI
 struct SearchView: View {
     let onSelect: (VideoCardItem) -> Void
     let onClose: () -> Void
+    var preferYouTube = false
+    var initialQuery = ""
+    @Environment(\.openYouTubeChannel) private var openChannel
+    @State private var youtube = YouTubeAccount.shared
+    @State private var bili = AccountModel.shared
+    @State private var submitted = 0
+    private var history: [String] { SearchHistory.shared.entries(historyScope) }
+    @State private var submittedIdentity = ""
+    @State private var clearHistory = false
     @Environment(\.openUpSpace) private var openUpSpace
     @AppStorage(GeneralSettings.bilibiliEnabledKey) private var bilibiliOn = true
     @AppStorage(GeneralSettings.youtubeEnabledKey) private var youtubeOn = true
@@ -39,30 +48,43 @@ struct SearchView: View {
     @State private var results: FeedPresenter?
     @State private var userResults: UserSearchPresenter?
     @State private var hots: [SearchHot] = []
-    @AppStorage("searchHistory") private var historyData = Data()
     @FocusState private var focused: Bool
 
     private var visibleKinds: [Kind] { Self.availableKinds(bilibiliOn: bilibiliOn, youtubeOn: youtubeOn) }
     private var directMatch: LinkRouter.Match? { LinkRouter.parse(text) }
 
-    private var history: [String] {
-        (try? JSONDecoder().decode([String].self, from: historyData)) ?? []
+    private var historyScope: String { kind == .youtube ? youtube.scope : bili.scope }
+    private var identity: String { bili.scope + "|" + youtube.scope }
+    private var prompt: String {
+        if kind == .youtube { return youtube.dataAvailable ? "搜索 YouTube 或粘贴链接" : "搜公开频道内容或粘贴 YouTube 链接" }
+        return "搜索视频、UP 主、番剧或粘贴链接"
+    }
+
+    private var resultKey: String {
+        let account = kind == .youtube ? youtube.sessionVersion : bili.sessionVersion
+        return "\(submitted)|\(account)|\(identity)|\(keyword.isEmpty)|\(kind.rawValue)|\(order.rawValue)|\(duration.rawValue)|\(userOrder.rawValue)|\(ytFilter.rawValue)"
     }
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: TwinSpacing.m) {
-                Button(action: onClose) { Image(systemName: "chevron.left").font(TwinFont.sectionTitle) }
-                    .buttonStyle(.twinPress)
-                    .help("返回（Esc）")
-                TextField("搜索 B 站 / YouTube，或粘贴视频链接 / BV 号", text: $text)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: TwinFont.Size.large))
-                    .padding(.horizontal, TwinSpacing.m)
-                    .frame(height: 34)
-                    .background(TwinTheme.searchBackground, in: RoundedRectangle(cornerRadius: TwinRadius.small))
-                    .focused($focused)
-                    .onSubmit { submit(text) }
+                TwinBackButton(action: onClose)
+                HStack(spacing: TwinSpacing.sPlus) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField(prompt, text: $text)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: TwinFont.Size.large))
+                        .focused($focused)
+                        .onSubmit { submit(text) }
+                    if !text.isEmpty {
+                        Button { text = ""; keyword = ""; focused = true } label: {
+                            Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        }.buttonStyle(.plain).twinIconLabel("清空搜索")
+                    }
+                }
+                .padding(.horizontal, TwinSpacing.mPlus)
+                .frame(height: 38)
+                .twinGlass(in: Capsule(), interactive: true)
                 if let match = directMatch {
                     let accent: Color = {
                         if case .youtube = match.target { return TwinTheme.youtube }
@@ -85,15 +107,19 @@ struct SearchView: View {
                 }
             }
             .padding(.horizontal, TwinSpacing.xl)
-            .padding(.top, 36)
+            .padding(.top, TwinSpacing.m)
             .padding(.bottom, TwinSpacing.s)
 
-            if keyword.isEmpty {
-                suggestions
-            } else {
-                HStack {
-                    TwinTabBar(tabs: visibleKinds, selection: $kind, title: \.title)
-                    Spacer()
+            HStack {
+                if visibleKinds.count > 1 {
+                    TwinTabBar(tabs: visibleKinds, selection: $kind, title: \.title,
+                               accent: kind == .youtube ? TwinTheme.youtube : TwinTheme.bilibili)
+                } else {
+                    Text(kind == .youtube ? "YouTube" : "哔哩哔哩")
+                        .font(TwinFont.sectionTitle).foregroundStyle(kind == .youtube ? TwinTheme.youtubeText : TwinTheme.bilibiliText)
+                }
+                Spacer()
+                if !keyword.isEmpty {
                     if kind == .video {
                         TwinFilterMenu(
                             systemImage: "arrow.up.arrow.down", options: BiliAPI.SearchOrder.allCases,
@@ -107,11 +133,26 @@ struct SearchView: View {
                             selection: $userOrder, title: \.title)
                     } else if kind == .youtube {
                         TwinFilterMenu(
-                            systemImage: "arrow.up.arrow.down", options: YouTubeAPI.SearchFilter.allCases,
+                            systemImage: "arrow.up.arrow.down", options: YouTubeAPI.SearchFilter.available(data: youtube.dataAvailable),
                             selection: $ytFilter, title: \.title)
                     }
                 }
-                .padding(.horizontal, TwinSpacing.l)
+            }
+            .padding(.horizontal, TwinSpacing.xl)
+            .padding(.vertical, TwinSpacing.xs)
+
+            if keyword.isEmpty {
+                suggestions
+            } else {
+                if kind == .youtube && !youtube.dataAvailable {
+                    HStack {
+                        Text("搜索范围为本机关注和公开频道")
+                        Spacer()
+                        YouTubeSearchLink(query: keyword)
+                    }
+                    .font(TwinFont.small).foregroundStyle(.secondary)
+                    .padding(.horizontal, TwinSpacing.xl).padding(.vertical, TwinSpacing.xs)
+                }
                 if kind == .user, let userResults {
                     UserSearchGridView(
                         presenter: userResults,
@@ -133,15 +174,33 @@ struct SearchView: View {
         }
         .background(TwinTheme.background)
         .onAppear {
-            focused = true
+            if !youtube.dataAvailable { ytFilter = .uploadDate }
+            if preferYouTube && youtubeOn { kind = .youtube }
             if !visibleKinds.contains(kind), let first = visibleKinds.first { kind = first }
+            if !initialQuery.isEmpty, keyword.isEmpty { submit(initialQuery) }
+            focused = true
         }
-        .task { if bilibiliOn { hots = (try? await BiliAPI.getSearchHots()) ?? [] } }
-        .onChange(of: kind) { reload() }
-        .onChange(of: order) { reload() }
-        .onChange(of: duration) { reload() }
-        .onChange(of: userOrder) { reload() }
-        .onChange(of: ytFilter) { reload() }
+        .onChange(of: visibleKinds) { _, kinds in
+            // Turning a platform off isn't a request to send its query to another service.
+            if !kinds.contains(kind), let first = kinds.first {
+                resetSearch()
+                kind = first
+            }
+        }
+        .task(id: bilibiliOn && kind != .youtube && keyword.isEmpty) {
+            if bilibiliOn, kind != .youtube, keyword.isEmpty, hots.isEmpty {
+                hots = (try? await BiliAPI.getSearchHots()) ?? []
+            }
+        }
+        .onChange(of: identity) { _, _ in resetSearch() }
+        .onChange(of: youtube.dataAvailable) { _, available in ytFilter = available ? .relevance : .uploadDate }
+        .task(id: resultKey) { reload() }
+        .onDisappear { results?.cancel(); userResults?.cancel() }
+        .confirmationDialog("清空当前身份的搜索历史？", isPresented: $clearHistory) {
+            Button("清空", role: .destructive) {
+                SearchHistory.shared.clear([historyScope])
+            }
+        }
     }
 
     private var suggestions: some View {
@@ -151,30 +210,52 @@ struct SearchView: View {
                     HStack {
                         Text("搜索历史").font(TwinFont.sectionTitle)
                         Spacer()
-                        Button("清空") { historyData = Data() }.buttonStyle(.twinPress).foregroundStyle(TwinTheme.fontGrey)
+                        Button("清空") { clearHistory = true }.buttonStyle(.twinPress).foregroundStyle(TwinTheme.fontGrey)
                     }
                     FlowTags(tags: history) { submit($0) }
                 }
-                Text("热搜").font(TwinFont.sectionTitle)
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: TwinSpacing.m) {
-                    ForEach(Array(hots.enumerated()), id: \.offset) { i, hot in
-                        Button {
-                            submit(hot.keyword)
-                        } label: {
-                            HStack(spacing: TwinSpacing.s) {
-                                Text("\(i + 1)").monospacedDigit()
-                                    .foregroundStyle(i < 3 ? TwinTheme.bilibiliText : TwinTheme.fontGrey)
-                                    .frame(width: 22, alignment: .leading)
-                                Text(hot.showName.isEmpty ? hot.keyword : hot.showName).lineLimit(1)
-                                if !hot.icon.isEmpty {
-                                    RemoteImage(url: URL(string: hot.icon), contentMode: .fit, width: 48)
-                                        .frame(height: 14)
+                if kind == .youtube && youtubeOn {
+                    Text("浏览公开频道").font(TwinFont.sectionTitle)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 170))], spacing: TwinSpacing.sPlus) {
+                        ForEach(YouTubePublicFeed.featured) { ch in
+                            Button { openChannel(.init(id: ch.id, name: ch.title)) } label: {
+                                HStack {
+                                    Image(systemName: "play.rectangle.fill").foregroundStyle(TwinTheme.youtubeText)
+                                    Text(ch.title).font(TwinFont.subTab).lineLimit(1)
+                                    Spacer()
+                                    Image(systemName: "chevron.right").font(TwinFont.caption).foregroundStyle(.secondary)
                                 }
+                                .padding(TwinSpacing.m).background(TwinTheme.fill, in: RoundedRectangle(cornerRadius: TwinRadius.card))
                             }
-                            .font(TwinFont.body)
-                            .contentShape(Rectangle())
+                            .buttonStyle(.twinPress)
                         }
-                        .buttonStyle(.twinPress)
+                    }
+                    if !youtube.dataAvailable {
+                        Text("当前搜索本机关注和公开频道的近期视频。也可以粘贴 YouTube 视频链接或频道 ID。")
+                            .font(TwinFont.body).foregroundStyle(.secondary)
+                    }
+                } else if bilibiliOn && !hots.isEmpty {
+                    Text("哔哩哔哩热搜").font(TwinFont.sectionTitle)
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: TwinSpacing.m) {
+                        ForEach(Array(hots.enumerated()), id: \.offset) { i, hot in
+                            Button {
+                                submit(hot.keyword)
+                            } label: {
+                                HStack(spacing: TwinSpacing.s) {
+                                    Text("\(i + 1)").monospacedDigit()
+                                        .foregroundStyle(i < 3 ? TwinTheme.bilibiliText : TwinTheme.fontGrey)
+                                        .frame(width: 22, alignment: .leading)
+                                    Text(hot.showName.isEmpty ? hot.keyword : hot.showName).lineLimit(1)
+                                    if !hot.icon.isEmpty {
+                                        RemoteImage(url: URL(string: hot.icon), contentMode: .fit, width: 48)
+                                            .frame(height: 14)
+                                    }
+                                }
+                                .font(TwinFont.body)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.twinPress)
+                        }
                     }
                 }
             }
@@ -183,8 +264,12 @@ struct SearchView: View {
     }
 
     private func submit(_ query: String) {
-        let q = query.trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { text = ""; keyword = ""; return }
+        if youtubeOn, let channel = YouTubeAPI.channelID(q) {
+            openChannel(.init(id: channel))
+            return
+        }
         if let match = LinkRouter.parse(q) {
             onClose()
             onSelect(match.cardItem)
@@ -192,15 +277,26 @@ struct SearchView: View {
         }
         text = q
         keyword = q
-        var list = history.filter { $0 != q }
-        list.insert(q, at: 0)
-        historyData = (try? JSONEncoder().encode(Array(list.prefix(20)))) ?? Data()
+        SearchHistory.shared.record(q, in: historyScope)
+        submittedIdentity = identity
+        submitted += 1
+    }
+
+    private func resetSearch() {
+        clearHistory = false
+        submittedIdentity = ""
+        text = ""
+        keyword = ""
+        hots = []
         reload()
     }
 
     private func reload() {
-        guard !keyword.isEmpty else { return }
+        results?.cancel()
         userResults?.cancel()
+        results = nil
+        userResults = nil
+        guard visibleKinds.contains(kind), !keyword.isEmpty, submittedIdentity == identity else { return }
         if kind == .user {
             userResults = UserSearchPresenter(keyword: keyword, order: userOrder)
         } else if kind == .youtube {
@@ -224,6 +320,7 @@ final class UserSearchPresenter {
     private(set) var reachedEnd = false
     private(set) var error: String?
     private var nextPage = 1
+    private var generation = 0
     @ObservationIgnored private var loadTask: Task<Void, Never>?
 
     init(keyword: String, order: BiliAPI.SearchUserOrder) {
@@ -232,6 +329,7 @@ final class UserSearchPresenter {
     }
 
     func cancel() {
+        generation += 1
         loadTask?.cancel()
         loadTask = nil
         loading = false
@@ -253,8 +351,10 @@ final class UserSearchPresenter {
         error = nil
         let page = nextPage
         loadTask?.cancel()
+        generation += 1
+        let id = generation
         loadTask = Task { [weak self] in
-            defer { self?.loading = false }
+            defer { if self?.generation == id { self?.loading = false } }
             do {
                 guard let self else { return }
                 let res = try await BiliAPI.searchUsers(keyword: self.keyword, page: page, order: self.order)

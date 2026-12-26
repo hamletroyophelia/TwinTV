@@ -15,6 +15,7 @@ struct VideoDetailView: View {
     /// 小窗关闭：停止播放。结束页的返回收成小窗。
     let onClose: () -> Void
     var isMiniPlayer = false
+    var isPoppedOut = false
     var onToggleMiniPlayer: (() -> Void)? = nil
     var onPopOutStateChange: ((Bool) -> Void)? = nil
     var onMiniDragChanged: (CGSize) -> Void = { _ in }
@@ -50,8 +51,8 @@ struct VideoDetailView: View {
     @State private var uploads: FeedPresenter?
 
     init(
-        bvid: String,
-        isMiniPlayer: Bool = false,
+        bvid: String, startTime: Double? = nil, initialPart: Int? = nil, downloadCID: UInt64? = nil,
+        isMiniPlayer: Bool = false, isPoppedOut: Bool = false,
         initialMusicMode: Bool = false,
         onToggleMiniPlayer: (() -> Void)? = nil,
         onPopOutStateChange: ((Bool) -> Void)? = nil,
@@ -61,9 +62,11 @@ struct VideoDetailView: View {
         onMinimize: @escaping () -> Void,
         onClose: @escaping () -> Void
     ) {
-        _model = State(initialValue: VideoDetailModel(bvid: bvid))
+        _model = State(initialValue: VideoDetailModel(bvid: bvid, startTime: startTime, initialPart: initialPart, downloadCID: downloadCID))
+        if downloadCID != nil { _tab = State(initialValue: .pages) }
         _showMusicMode = State(initialValue: initialMusicMode)
         self.isMiniPlayer = isMiniPlayer
+        self.isPoppedOut = isPoppedOut
         self.initialMusicMode = initialMusicMode
         self.onToggleMiniPlayer = onToggleMiniPlayer
         self.onPopOutStateChange = onPopOutStateChange
@@ -81,8 +84,10 @@ struct VideoDetailView: View {
             } else {
                 PlayerPageScaffold(onClose: onMinimize, showsBackButton: false) {
                     playerArea(onBack: onMinimize)
-                    DanmakuComposer(danmakuOn: $danmakuOn, sending: model.player.sendingDanmaku) {
-                        await model.player.sendDanmaku($0)
+                    if model.downloadCID == nil {
+                        DanmakuComposer(danmakuOn: $danmakuOn, sending: model.player.sendingDanmaku) {
+                            await model.player.sendDanmaku($0)
+                        }
                     }
                     info
                 } side: {
@@ -94,9 +99,13 @@ struct VideoDetailView: View {
             model.openVideo = onOpenVideo
             model.openCard = { openCard($0, handoff: .continued) }
             model.load()
+            if isPoppedOut && isMiniPlayer { popOut() }
         }
-        .onChange(of: model.ended) { _, ended in
-            if ended { continueInMini() }
+        .onChange(of: model.player.switchError) { _, message in
+            if let message { model.toasts.show(message, kind: .error) }
+        }
+        .onChange(of: miniContinuation) { _, candidate in
+            if candidate != nil { continueInMini() }
         }
         .onChange(of: isMiniPlayer) { _, mini in
             if mini, model.ended { model.autoplayHeld = true }
@@ -106,7 +115,7 @@ struct VideoDetailView: View {
         // AI 视频总结：有就显示，没有就不占位置。
         .task(id: "\(model.detail?.bvid ?? "")|\(model.detail?.cid ?? 0)") {
             conclusion = nil
-            guard let d = model.detail else { return }
+            guard model.downloadCID == nil, let d = model.detail, d.owner.mid != 0 else { return }
             conclusion = await BiliAPI.getConclusion(bvid: d.bvid, cid: d.cid, upMid: d.owner.mid)
         }
         .onChange(of: model.detail?.tname, initial: true) { _, tname in
@@ -121,7 +130,14 @@ struct VideoDetailView: View {
             }
         }
         .twinToast(model.toasts)
+        .onReceive(NotificationCenter.default.publisher(for: .twinAddBookmark)) { _ in
+            guard PlaybackCenter.shared.isOwner(model.player) else { return }
+            model.toasts.show(BookmarkStore.shared.mark(key: bookmarkKey, title: model.detail?.title ?? model.bvid,
+                                                      time: model.player.currentTime))
+        }
         .onReceive(NotificationCenter.default.publisher(for: .twinToggleMusicMode)) { _ in
+            guard PlaybackCenter.shared.isOwner(model.player) else { return }
+            if isMiniPlayer { onToggleMiniPlayer?() }
             showMusicMode.toggle()
         }
         .overlay {
@@ -140,15 +156,8 @@ struct VideoDetailView: View {
                     volume: Double(p.volume),
                     isMuted: p.isMuted,
                     subtitleTracks: model.player.subtitleTracks,
-                    externalBilingualDoc: nil,
-                    audioOnly: model.player.audioOnly,
-                    onTogglePlay: {
-                        if PlaybackControlsModel.shouldPause(status: p.timeControlStatus, rate: p.rate) {
-                            p.pause()
-                        } else {
-                            p.play()
-                        }
-                    },
+                    audioOnly: model.player.supportsAudioOnly ? model.player.audioOnly : nil,
+                    onTogglePlay: { model.player.togglePlay() },
                     onSeek: { model.player.seek(to: $0) },
                     onPrev: nil,
                     onNext: candidate?.action,
@@ -160,10 +169,23 @@ struct VideoDetailView: View {
                     onToggleAudioOnly: { model.player.setAudioOnly($0) },
                     onClose: { showMusicMode = false }
                 )
+                .id("\(model.bvid)-\(model.currentPage?.cid ?? 0)")
                 .transition(.opacity)
             }
         }
         .animation(TwinMotion.quick, value: showMusicMode)
+    }
+
+    private var miniContinuation: String? {
+        guard isMiniPlayer, model.ended, !model.autoplayHeld, PlayStrategy.current.autoAdvances else { return nil }
+        return model.nextCandidate(strategy: PlayStrategy.current)?.item.id
+    }
+
+    private func popOut() {
+        onPopOutStateChange?(true)
+        FloatingMiniWindow.shared.showBilibili(
+            player: model.player.player, title: model.detail?.title ?? "哔哩哔哩",
+            onDockBack: { onPopOutStateChange?(false) }, onClose: onClose)
     }
 
     private var miniPlayerBody: some View {
@@ -174,14 +196,7 @@ struct VideoDetailView: View {
                     current: model.player.currentTime, duration: model.player.duration)
             },
             onTogglePlay: { model.player.togglePlay() },
-            onPopOut: {
-                onPopOutStateChange?(true)
-                FloatingMiniWindow.shared.showBilibili(
-                    player: model.player.player,
-                    title: model.detail?.title ?? "",
-                    onDockBack: { onPopOutStateChange?(false) },
-                    onClose: onClose)
-            },
+            onPopOut: popOut,
             onExpand: { onToggleMiniPlayer?() },
             onClose: onClose,
             onDragChanged: onMiniDragChanged,
@@ -193,7 +208,7 @@ struct VideoDetailView: View {
 
     /// 小窗里播完：有下一项就直接接着播，不把结束页铺进 360×202。
     private func continueInMini() {
-        guard isMiniPlayer, model.ended, PlayStrategy.current.autoAdvances else { return }
+        guard isMiniPlayer, model.ended, !model.autoplayHeld, PlayStrategy.current.autoAdvances else { return }
         model.nextCandidate(strategy: PlayStrategy.current)?.action()
     }
 
@@ -208,7 +223,7 @@ struct VideoDetailView: View {
                 onClose: onBack,
                 onOpenSettings: { openSettings() },
                 onShowPlaylist: {
-                    tab = (model.detail?.pages.count ?? 0) > 1 ? .pages : .related
+                    tab = model.downloadCID != nil || (model.detail?.pages.count ?? 0) > 1 ? .pages : .related
                 },
                 onOverlay: nil,
                 stream: model.player,
@@ -220,7 +235,7 @@ struct VideoDetailView: View {
                 VStack(spacing: TwinSpacing.s) {
                     Text(message).foregroundStyle(.white)
                     if let page = model.currentPage {
-                        Button("重试") { model.player.load(bvid: model.bvid, cid: page.cid) }
+                        Button("重试") { model.player.load(.video(bvid: model.bvid, cid: page.cid), localOnly: model.downloadCID != nil) }
                     }
                 }
             default:
@@ -239,9 +254,20 @@ struct VideoDetailView: View {
         }
     }
 
+    private var bookmarkKey: String { BookmarkStore.videoKey(bvid: model.bvid, page: model.currentPage) }
+    private var bookmarkList: some View {
+        VideoBookmarksSection(
+            videoKey: bookmarkKey, videoTitle: model.detail?.title ?? model.bvid,
+            currentTime: { model.player.currentTime }, onSeek: { model.player.seek(to: $0) },
+            onNotice: { model.toasts.show($0) })
+    }
+
     @ViewBuilder
     private var info: some View {
-        if let d = model.detail {
+        if model.downloadCID != nil, let page = model.currentPage {
+            LocalFileInfo(cid: page.cid)
+            bookmarkList.playerInfoCard()
+        } else if let d = model.detail {
             PlayerTitle(text: d.title)
             // 统计信息放进自动换行的布局：窗口变窄时换行而不是把整列撑宽。
             PlayerMetaRow(items: [
@@ -269,7 +295,7 @@ struct VideoDetailView: View {
             statTiles(d.stat)
             if !model.related.isEmpty { relatedGrid }
         } else if let error = model.error {
-            Text(error).foregroundStyle(TwinTheme.fontGrey)
+            TwinEmptyState(systemImage: "exclamationmark.triangle", message: error, actionTitle: "重试") { model.load() }
         }
     }
 
@@ -299,14 +325,7 @@ struct VideoDetailView: View {
             if !model.player.seekExtras.chapters.isEmpty {
                 chapterList(model.player.seekExtras.chapters)
             }
-            VideoBookmarksSection(
-                videoKey: "bv:\(d.bvid)",
-                videoTitle: d.title,
-                accent: TwinTheme.bilibili,
-                currentTime: { model.player.currentTime },
-                onSeek: { model.player.seek(to: $0) },
-                onNotice: { model.toasts.show($0) }
-            )
+            bookmarkList
             if !model.tags.isEmpty {
                 PlayerTagFlow(tags: model.tags)
             }
@@ -513,7 +532,7 @@ struct VideoDetailView: View {
         for page in pages {
             DownloadManager.shared.enqueue(
                 bvid: model.bvid, cid: page.cid, title: detail.title, part: detail.pages.count > 1 ? page.part : "",
-                author: detail.owner.name, cover: detail.pic)
+                author: detail.owner.name, cover: detail.pic, sequence: page.page)
         }
         model.toasts.show(pages.count > 1 ? "已加入下载：\(pages.count) 个分 P" : "已加入下载")
     }
@@ -525,6 +544,8 @@ struct VideoDetailView: View {
             case .comment:
                 if let comments = model.comments {
                     CommentsView(model: comments)
+                } else if let error = model.error {
+                    TwinEmptyState(message: error, actionTitle: "重试") { model.load() }
                 } else {
                     TwinSkeletonList()
                 }
@@ -549,6 +570,7 @@ struct VideoDetailView: View {
     }
 
     private var visibleTabs: [SideTab] {
+        if model.downloadCID != nil { return [.pages, .queue] }
         var tabs: [SideTab] = [.comment]
         if (model.detail?.pages.count ?? 0) > 1 { tabs.append(.pages) }
         if model.detail?.ugcSeason != nil { tabs.append(.season) }

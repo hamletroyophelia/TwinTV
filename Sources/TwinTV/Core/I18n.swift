@@ -17,15 +17,10 @@ final class I18n: @unchecked Sendable {
     private init() {
         let fm = FileManager.default
         let bundled = Bundle.main.resourceURL?.appendingPathComponent("i18n")
-        let repo = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()  // Core
-            .deletingLastPathComponent()  // TwinTV
-            .deletingLastPathComponent()  // Sources
-            .deletingLastPathComponent()  // TwinTV 包
-            .appendingPathComponent("Support/wiliwili/i18n")
+        let repo = ResourcePaths.development?.appendingPathComponent("wiliwili/i18n")
         if let bundled, fm.fileExists(atPath: bundled.path) {
             root = bundled
-        } else if fm.fileExists(atPath: repo.path) {
+        } else if let repo, fm.fileExists(atPath: repo.path) {
             root = repo
         } else {
             root = nil

@@ -17,6 +17,10 @@ struct SettingsView: View {
             }
         }
 
+        static func available(bilibili: Bool) -> [Category] {
+            allCases.filter { bilibili || ($0 != .danmaku && $0 != .quality) }
+        }
+
         var title: String {
             switch self {
             case .general: "通用"
@@ -45,25 +49,78 @@ struct SettingsView: View {
     }
 
     @AppStorage("settings.category") private var selected = Category.general.rawValue
+    @State private var hovered: Category?
+    @FocusState private var focused: Category?
 
-    private var category: Category { Category.resolve(selected) }
+    @AppStorage(GeneralSettings.bilibiliEnabledKey) private var bilibiliOn = true
+    @AppStorage(GeneralSettings.youtubeEnabledKey) private var youtubeOn = true
+    @AppStorage(TwinPrivacy.versionKey) private var accepted = 0
+    private var categories: [Category] { Category.available(bilibili: bilibiliOn) }
+
+    private var category: Category {
+        let item = Category.resolve(selected)
+        return categories.contains(item) ? item : .general
+    }
 
     var body: some View {
-        NavigationSplitView {
-            List(Category.allCases, selection: Binding(get: { category }, set: { selected = ($0 ?? .general).rawValue })) { item in
-                let isSelected = item == category
-                Label {
-                    Text(item.title)
-                } icon: {
-                    Image(systemName: item.icon)
-                        .font(.system(size: TwinFont.Size.small, weight: .medium))
-                        .foregroundStyle(isSelected ? TwinTheme.bilibiliText : TwinTheme.fontGrey)
-                        .frame(width: 20, height: 20)
-                }
-                .tag(item)
+        if TwinPrivacy.needsConsent(youtube: youtubeOn, accepted: accepted) {
+            ScrollView {
+                PlatformConsentView(firstLaunch: true) { accepted = TwinPrivacy.version } decline: {
+                    bilibiliOn = true
+                    youtubeOn = false
+                }.padding(TwinSpacing.l)
+            }.frame(width: 660, height: 530)
+        } else { settings }
+    }
+
+    private func categoryButton(_ item: Category) -> some View {
+        let active = category == item
+        let accent = bilibiliOn ? TwinTheme.bilibili : TwinTheme.youtube
+        let text = active ? TwinTheme.text(for: accent) : TwinTheme.textStrong
+        return Button { selected = item.rawValue } label: {
+            HStack(spacing: TwinSpacing.sPlus) {
+                Image(systemName: item.icon)
+                    .font(.system(size: TwinFont.Size.body, weight: .medium))
+                    .foregroundStyle(active ? text : TwinTheme.fontGrey)
+                    .frame(width: 20, height: 20)
+                Text(item == .storage && !bilibiliOn ? "图片缓存" : item.title)
+                    .font(active ? TwinFont.subTab.weight(.semibold) : TwinFont.body).lineLimit(1)
+                    .foregroundStyle(text)
+                Spacer(minLength: 0)
             }
-            .navigationSplitViewColumnWidth(184)
-        } detail: {
+            .padding(.horizontal, TwinSpacing.m)
+            .frame(height: max(36, 34 * TwinTextScale.current))
+            .background(active ? accent.opacity(0.14) : hovered == item ? TwinTheme.fillHover : .clear,
+                        in: RoundedRectangle(cornerRadius: TwinRadius.control))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.twinPress)
+        .accessibilityAddTraits(active ? .isSelected : [])
+        .onHover { over in hovered = over ? item : (hovered == item ? nil : hovered) }
+        .focused($focused, equals: item)
+        .onMoveCommand { direction in
+            guard let index = categories.firstIndex(of: item), direction == .up || direction == .down else { return }
+            let next = categories[min(categories.count - 1, max(0, index + (direction == .up ? -1 : 1)))]
+            focused = next
+            selected = next.rawValue
+        }
+    }
+
+    private var settings: some View {
+        HStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: TwinSpacing.xs) {
+                    ForEach(categories) { item in
+                        if item == .playback || item == .storage {
+                            Divider().padding(.horizontal, TwinSpacing.m).padding(.vertical, TwinSpacing.s)
+                        }
+                        categoryButton(item)
+                    }
+                }.padding(TwinSpacing.m)
+            }
+            .frame(width: max(184, 170 * TwinTextScale.current))
+            .background(.thinMaterial)
+            Divider()
             Group {
                 switch category {
                 case .general: GeneralSettingsPane()
@@ -76,10 +133,9 @@ struct SettingsView: View {
                 case .storage: StorageSettingsPane()
                 }
             }
-            .navigationTitle(category.title)
+            .navigationTitle(category == .storage && !bilibiliOn ? "图片缓存" : category.title)
         }
-        .toolbar(removing: .sidebarToggle)
-        .frame(width: 780, height: 620)
+        .frame(minWidth: 716, idealWidth: 796, maxWidth: 980, minHeight: 494, idealHeight: 584, maxHeight: 784)
     }
 }
 
@@ -105,28 +161,14 @@ enum GeneralSettings {
 /// YouTube 播放器（官方嵌入播放器）的选项。
 enum YouTubeSettings {
     static let captionsKey = "youtube.captions"
-    static let hideAnnotationsKey = "youtube.hideAnnotations"
     static let languageKey = "youtube.language"
-    static let adBlockKey = "youtube.adBlock"
-
-    static var adBlockEnabled: Bool {
-        UserDefaults.standard.bool(forKey: adBlockKey)
-    }
-
     static func register() {
         UserDefaults.standard.register(defaults: [
-            captionsKey: false, hideAnnotationsKey: true, languageKey: "zh-CN", adBlockKey: true,
+            captionsKey: false, languageKey: "zh-CN",
         ])
     }
 
-    /// 追加到 embed 地址后的参数。
-    static var embedParameters: String {
-        let d = UserDefaults.standard
-        var parts = ["hl=\(d.string(forKey: languageKey) ?? "zh-CN")"]
-        if d.bool(forKey: captionsKey) { parts.append("cc_load_policy=1") }
-        if d.bool(forKey: hideAnnotationsKey) { parts.append("iv_load_policy=3") }
-        return parts.joined(separator: "&")
-    }
+
 }
 
 // MARK: - 共用设置行组件
@@ -140,7 +182,7 @@ private struct FolderPickerRow: View {
     var body: some View {
         LabeledContent(title) {
             HStack(spacing: TwinSpacing.s) {
-                Text(resolvedURL.path(percentEncoded: false))
+                Text((resolvedURL.path(percentEncoded: false) as NSString).abbreviatingWithTildeInPath)
                     .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 Button("选择…") { if let path = chooseFolder() { storedPath = path } }
                 if !storedPath.isEmpty { Button("默认") { storedPath = "" } }
@@ -190,7 +232,25 @@ private struct GeneralSettingsPane: View {
     @AppStorage(GeneralSettings.youtubeEnabledKey) private var youtubeOn = true
     @AppStorage(GeneralSettings.glassTintKey) private var glassTint = true
     @AppStorage(TwinTextSize.settingKey) private var textSize = TwinTextSize.standard.rawValue
-    @AppStorage("searchHistory") private var searchHistory = Data()
+    @AppStorage(TwinPrivacy.versionKey) private var accepted = 0
+    @State private var needsConsent = false
+    @State private var showPolicy = false
+    @State private var clearing: LocalDataAction?
+    private enum LocalDataAction: String {
+        case search = "清空当前身份的搜索记录"
+        case resume = "清空当前身份的续播位置"
+        case legacy = "清空旧版未区分账号的搜索记录"
+    }
+    private var scopes: [String] {
+        (bilibiliOn ? [AccountModel.shared.scope] : []) + (youtubeOn ? [YouTubeAccount.shared.scope] : [])
+    }
+
+    private var youtubeSelection: Binding<Bool> {
+        Binding(get: { youtubeOn }, set: { value in
+            if TwinPrivacy.needsConsent(youtube: value, accepted: accepted) { needsConsent = true }
+            else { youtubeOn = value }
+        })
+    }
 
     var body: some View {
         Form {
@@ -199,14 +259,14 @@ private struct GeneralSettingsPane: View {
                     Label("哔哩哔哩", systemImage: "tv").foregroundStyle(TwinTheme.bilibiliText)
                 }
                 .disabled(bilibiliOn && !youtubeOn)
-                Toggle(isOn: $youtubeOn) {
+                Toggle(isOn: youtubeSelection) {
                     Label("YouTube", systemImage: "tv").foregroundStyle(TwinTheme.youtubeText)
                 }
                 .disabled(youtubeOn && !bilibiliOn)
             } header: {
                 Text("使用的平台")
             } footer: {
-                Text("关闭的平台会从侧栏、菜单和相关设置中隐藏；至少保留一个。").font(.caption).foregroundStyle(.secondary)
+                Text("至少保留一个平台。关闭平台将停止该平台的播放，保留本机记录。").font(.caption).foregroundStyle(.secondary)
             }
             Section("外观") {
                 Picker("外观", selection: $appearance) {
@@ -237,8 +297,17 @@ private struct GeneralSettingsPane: View {
                         Text("YouTube · 订阅").tag("ytSubscriptions")
                     }
                 }
-                Button(tr("wiliwili/setting/app/others/clear_history")) { searchHistory = Data() }
-                    .disabled(searchHistory.isEmpty)
+                LabeledContent("搜索历史") {
+                    Button("清空当前记录…") { clearing = .search }
+                        .disabled(!scopes.contains(where: { !SearchHistory.shared.entries($0).isEmpty }))
+                }
+                if SearchHistory.shared.hasLegacy {
+                    Button("清空旧版搜索记录…") { clearing = .legacy }
+                }
+                LabeledContent("续播位置") {
+                    Button("清空当前进度…") { clearing = .resume }
+                }
+                Button("隐私说明与使用条款") { showPolicy = true }
             }
             Section("关于") {
                 HStack(spacing: TwinSpacing.m) {
@@ -249,7 +318,8 @@ private struct GeneralSettingsPane: View {
                         HStack(spacing: TwinSpacing.s) {
                             Text("双台 TwinTV").font(TwinFont.sectionTitle)
                             if let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String, !ver.isEmpty {
-                                Text(ver).font(TwinFont.caption).foregroundStyle(.secondary)
+                                let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+                                Text(ver + (build.isEmpty ? "" : " (\(build))")).font(TwinFont.caption).foregroundStyle(.secondary)
                             }
                         }
                         Text("哔哩哔哩与 YouTube 的 macOS 原生客户端 · 基于 wiliwili（GPL-3.0）")
@@ -257,12 +327,53 @@ private struct GeneralSettingsPane: View {
                     }
                 }
                 .padding(.vertical, TwinSpacing.xs)
+                if Bundle.main.object(forInfoDictionaryKey: "TwinTVDistribution") as? String == "adhoc" {
+                    Text("临时签名 · 未经 Apple 公证").font(TwinFont.small).foregroundStyle(.secondary)
+                }
+                HStack(spacing: TwinSpacing.l) {
+                    Link("项目主页", destination: TwinPrivacy.project)
+                    Link("下载新版本", destination: TwinPrivacy.project.appendingPathComponent("releases/latest"))
+                    Link("反馈问题", destination: TwinPrivacy.project.appendingPathComponent("issues"))
+                    if let folder = Bundle.main.resourceURL?.appendingPathComponent("Licenses"),
+                       FileManager.default.fileExists(atPath: folder.path) {
+                        Button("开源许可") { NSWorkspace.shared.open(folder) }.buttonStyle(.link)
+                    }
+                }.font(TwinFont.small)
             }
-            FontAndSubtitleSection()
+            FontAndSubtitleSection(bilibiliOn: bilibiliOn)
         }
         .formStyle(.grouped)
-        .onChange(of: bilibiliOn) { _, on in if !on, launchSection == "home" || launchSection == "dynamic" { launchSection = "ytHome" } }
-        .onChange(of: youtubeOn) { _, on in if !on, launchSection == "ytHome" || launchSection == "ytSubscriptions" { launchSection = "home" } }
+        .sheet(isPresented: $needsConsent) {
+            ScrollView {
+                PlatformConsentView(firstLaunch: false) {
+                    accepted = TwinPrivacy.version
+                    youtubeOn = true
+                    needsConsent = false
+                } decline: { needsConsent = false }.padding(TwinSpacing.m)
+            }.frame(width: 648, height: 500)
+        }
+        .sheet(isPresented: $showPolicy) { PrivacyDocumentView() }
+        .confirmationDialog((clearing?.rawValue ?? "清空记录") + "？", isPresented: Binding(
+            get: { clearing != nil }, set: { if !$0 { clearing = nil } }
+        ), presenting: clearing) { action in
+            Button("清空", role: .destructive) {
+                switch action {
+                case .search: SearchHistory.shared.clear(scopes)
+                case .legacy: SearchHistory.shared.clear([], legacy: true)
+                case .resume:
+                    for identity in scopes { PlaybackProgress(scope: identity).clear() }
+                }
+            }
+        } message: { action in
+            if action == .resume {
+                Text("只清空当前身份的本机续播位置。正在播放的内容本次不再保存进度，再次打开时恢复记录。平台账号中的观看历史不受影响。")
+            } else {
+                Text(action == .legacy ? "旧版搜索记录没有账号标识。清空后无法恢复。" : "只清空已启用平台上当前身份的本机搜索记录。")
+            }
+        }
+        .onChange(of: scopes) { clearing = nil }
+        .onChange(of: bilibiliOn, initial: true) { _, on in if !on, launchSection == "home" || launchSection == "dynamic" { launchSection = "ytHome" } }
+        .onChange(of: youtubeOn, initial: true) { _, on in if !on, launchSection == "ytHome" || launchSection == "ytSubscriptions" { launchSection = "home" } }
     }
 }
 
@@ -272,8 +383,6 @@ private struct AccountsSettingsPane: View {
     @AppStorage(GeneralSettings.bilibiliEnabledKey) private var bilibiliOn = true
     @AppStorage(GeneralSettings.youtubeEnabledKey) private var youtubeOn = true
     @State private var account = AccountModel.shared
-    @State private var youtube = YouTubeAccount.shared
-    @State private var confirmYouTubeLogout = false
 
     var body: some View {
         Form {
@@ -282,29 +391,22 @@ private struct AccountsSettingsPane: View {
                     if let user = account.user {
                         LabeledContent("当前账号", value: user.name)
                         Button("退出登录") { Task { await account.logout() } }
+                    } else if account.isLoggedIn {
+                        Button("退出登录") { Task { await account.logout() } }
                     } else {
                         Text("未登录，可在“我的”页面扫码登录").foregroundStyle(.secondary)
+                    }
+                    if let message = account.message {
+                        Text(message).foregroundStyle(.secondary)
+                        Button(account.needsRemoval ? "重试移除" : "重试") { account.retry() }
                     }
                 }
             }
             if youtubeOn {
-                Section("YouTube") {
-                    if youtube.isLoggedIn {
-                        LabeledContent("Google 账号", value: youtube.sessionExpired ? "登录已过期" : "已登录")
-                        Button("退出 YouTube 账号…") { confirmYouTubeLogout = true }
-                        if youtube.sessionExpired { YouTubeBrowserLogin() }
-                    } else {
-                        YouTubeBrowserLogin()
-                    }
-                }
+                Section("YouTube") { YouTubeConnectionView() }
             }
         }
         .formStyle(.grouped)
-        .confirmationDialog("退出 YouTube 账号？", isPresented: $confirmYouTubeLogout) {
-            Button("退出登录", role: .destructive) { Task { await youtube.logout() } }
-        } message: {
-            Text("退出后需要重新在浏览器登录并导入。")
-        }
     }
 }
 
@@ -313,6 +415,7 @@ private struct AccountsSettingsPane: View {
 private struct RecommendSettingsPane: View {
     @AppStorage(GeneralSettings.bilibiliEnabledKey) private var bilibiliOn = true
     @AppStorage(GeneralSettings.youtubeEnabledKey) private var youtubeOn = true
+    private var availableYouTube: Bool { youtubeOn && YouTubeAccount.shared.dataAvailable }
     @AppStorage(AppSettings.Key.removeAds) private var removeAds = true
     @AppStorage(InterestStore.collectKey) private var collect = true
     @AppStorage(RecTuning.diversityKey) private var diversity = true
@@ -322,23 +425,25 @@ private struct RecommendSettingsPane: View {
 
     var body: some View {
         Form {
-            Section {
-                if bilibiliOn { RecommendModeRow(platform: .bilibili) }
-                if youtubeOn { RecommendModeRow(platform: .youtube) }
-            } header: {
-                Text("推荐方式")
-            } footer: {
-                Text("也可在首页右上角“推荐调节”中切换预设频道、时期和强度。").font(.caption).foregroundStyle(.secondary)
-            }
-            Section("推荐算法") {
-                Toggle(isOn: $diversity) {
-                    Text("打散相同作者与来源")
-                    Text("同一 UP 主 / 频道不连续出现，每页最多 3 个")
+            if bilibiliOn || availableYouTube {
+                Section {
+                    if bilibiliOn { RecommendModeRow(platform: .bilibili) }
+                    if availableYouTube { RecommendModeRow(platform: .youtube) }
+                } header: {
+                    Text("推荐方式")
+                } footer: {
+                    Text("也可在首页右上角“推荐调节”中切换预设频道、时期和强度。").font(.caption).foregroundStyle(.secondary)
                 }
-                Toggle("不再推荐看过的视频", isOn: $hideWatched)
-                Toggle(isOn: $learnFeedback) {
-                    Text("从“不感兴趣”学习")
-                    Text("卡片右键“不感兴趣”后降低相似内容与同作者权重")
+                Section("推荐算法") {
+                    Toggle(isOn: $diversity) {
+                        Text("打散相同作者与来源")
+                        Text("尽量交错排列不同作者。哔哩哔哩推荐每页较长时，同一 UP 主最多保留 3 条。")
+                    }
+                    Toggle("不再推荐看过的视频", isOn: $hideWatched)
+                    Toggle(isOn: $learnFeedback) {
+                        Text("从“不感兴趣”学习")
+                        Text("卡片右键“不感兴趣”后降低相似内容与同作者权重")
+                    }
                 }
             }
             Section("兴趣画像（仅存本机）") {
@@ -346,7 +451,7 @@ private struct RecommendSettingsPane: View {
                 if bilibiliOn { InterestDataRow(platform: .bilibili) }
                 if youtubeOn { InterestDataRow(platform: .youtube) }
             }
-            if youtubeOn {
+            if availableYouTube {
                 Section("YouTube 首页分类") {
                     Picker("分类内容语言", selection: $youtubeLanguage) {
                         Text("跟随系统").tag("auto")
@@ -356,10 +461,12 @@ private struct RecommendSettingsPane: View {
                     }
                 }
             }
-            Section("广告") {
-                Toggle(isOn: $removeAds) {
-                    Text("去除广告与推广")
-                    Text("隐藏广告卡片，播放仅走官方 CDN（不走 PCDN）")
+            if bilibiliOn {
+                Section("哔哩哔哩内容") {
+                    Toggle(isOn: $removeAds) {
+                        Text("隐藏推荐中的推广卡片")
+                        Text("只影响哔哩哔哩的信息流")
+                    }
                 }
             }
             ContentFilterSection(youtubeOn: youtubeOn)
@@ -397,7 +504,10 @@ private struct InterestDataRow: View {
                 Button("清除…") { confirm = true }.disabled(count == 0 && disliked == 0)
             }
         }
-        .onAppear(perform: reload)
+        .onChange(of: platform == .youtube ? YouTubeAccount.shared.scope : AccountModel.shared.scope, initial: true) {
+            confirm = false
+            reload()
+        }
         .onReceive(NotificationCenter.default.publisher(for: InterestStore.didChange).receive(on: RunLoop.main)) { _ in reload() }
         .confirmationDialog("清除\(platform.name)的兴趣画像？", isPresented: $confirm) {
             Button("清除画像与“不感兴趣”记录", role: .destructive) {
@@ -428,9 +538,7 @@ private struct PlaybackSettingsPane: View {
     @AppStorage(PlayerPreferences.pipHidesAppKey) private var pipHidesApp = true
     @AppStorage(PlayerPreferences.chromeHideDelayKey) private var hideDelay = 2.5
     @AppStorage(YouTubeSettings.captionsKey) private var captions = false
-    @AppStorage(YouTubeSettings.hideAnnotationsKey) private var hideAnnotations = true
     @AppStorage(YouTubeSettings.languageKey) private var language = "zh-CN"
-    @AppStorage(YouTubeSettings.adBlockKey) private var youtubeAdBlock = true
     @AppStorage(PlayerPreferences.screenshotFolderKey) private var folderPath = ""
     @AppStorage(PlayerPreferences.screenshotFormatKey) private var format = "png"
     @AppStorage(PlayerPreferences.screenshotCopyKey) private var copyShot = true
@@ -444,29 +552,26 @@ private struct PlaybackSettingsPane: View {
                         Text(mode.title).tag(mode.rawValue)
                     }
                 }
-                Picker("控件自动隐藏", selection: $hideDelay) {
-                    Text("1.5 秒").tag(1.5)
-                    Text("2.5 秒").tag(2.5)
-                    Text("4 秒").tag(4.0)
-                    Text("不自动隐藏").tag(0.0)
+                if bilibiliOn {
+                    Picker("控件自动隐藏", selection: $hideDelay) {
+                        Text("1.5 秒").tag(1.5)
+                        Text("2.5 秒").tag(2.5)
+                        Text("4 秒").tag(4.0)
+                        Text("不自动隐藏").tag(0.0)
+                    }
                 }
-                Toggle("开始画中画时隐藏应用窗口", isOn: $pipHidesApp)
+                Toggle("本机断点续播", isOn: $resume)
+                if bilibiliOn { Toggle("开始画中画时隐藏应用窗口", isOn: $pipHidesApp) }
             }
             if bilibiliOn {
                 Section("哔哩哔哩") {
-                    Toggle("断点续播（登录后从上次位置继续）", isOn: $resume)
                     Toggle(tr("wiliwili/player/setting/common/skip_opening_credits"), isOn: $skipClips)
                     Toggle(tr("wiliwili/setting/app/playback/report"), isOn: $reportHistory)
                 }
             }
             if youtubeOn {
                 Section {
-                    Toggle(isOn: $youtubeAdBlock) {
-                        Text("屏蔽 YouTube 广告")
-                        Text("拦截广告域名、隐藏浮层横幅并自动快进跳过贴片广告")
-                    }
                     Toggle("默认显示字幕", isOn: $captions)
-                    Toggle("隐藏视频注释卡片", isOn: $hideAnnotations)
                     Picker("播放器语言", selection: $language) {
                         Text("简体中文").tag("zh-CN")
                         Text("繁體中文").tag("zh-TW")
@@ -476,10 +581,10 @@ private struct PlaybackSettingsPane: View {
                 } header: {
                     Text("YouTube")
                 } footer: {
-                    Text("广告屏蔽与播放器参数对新打开的视频生效。").font(.caption).foregroundStyle(.secondary)
+                    Text("字幕和语言偏好对新打开的视频生效。画质、播放速度等由官方播放器控制。").font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if bilibiliOn || youtubeOn {
+            if bilibiliOn {
                 SponsorBlockSection()
             }
             if bilibiliOn {
@@ -541,12 +646,11 @@ private struct QualitySettingsPane: View {
     }
 }
 
-// MARK: - 6. 弹幕与字幕（合并原“弹幕”与“字幕与翻译”，并纳入 YouTube 直播弹幕）
+// MARK: - 6. 弹幕与字幕
 
 private struct DanmakuAndSubtitleSettingsPane: View {
     @AppStorage(GeneralSettings.youtubeEnabledKey) private var youtubeOn = true
     @AppStorage(DanmakuSettings.Key.on) private var on = true
-    @AppStorage(YouTubeDanmakuFeed.enabledKey) private var ytLiveDanmaku = true
     @AppStorage(DanmakuSettings.Key.area) private var area = 100.0
     @AppStorage(DanmakuSettings.Key.alpha) private var alpha = 80.0
     @AppStorage(DanmakuSettings.Key.fontSize) private var fontSize = 30.0
@@ -568,13 +672,7 @@ private struct DanmakuAndSubtitleSettingsPane: View {
         Form {
             Section("弹幕开关") {
                 Toggle("显示弹幕（D）", isOn: $on)
-                if youtubeOn {
-                    Toggle(isOn: $ytLiveDanmaku) {
-                        Text("YouTube 直播聊天显示成弹幕")
-                        Text("样式、屏蔽词与下方弹幕设置共用")
-                    }
-                    .disabled(!on)
-                }
+
             }
             Section("屏蔽与合并") {
                 Toggle(isOn: $mergeRepeats) {
@@ -643,6 +741,10 @@ private struct DanmakuAndSubtitleSettingsPane: View {
 // MARK: - 7. 操作与快捷键
 
 private struct ControlsSettingsPane: View {
+    @AppStorage(GeneralSettings.bilibiliEnabledKey) private var bilibiliOn = true
+    private var commands: [ShortcutCommand] {
+        ShortcutCommand.allCases.filter { bilibiliOn || ![.toggleDanmaku, .screenshot].contains($0) }
+    }
     @AppStorage(PlayerPreferences.seekStepKey) private var seekStep = 10.0
     @AppStorage(PlayerPreferences.volumeStepKey) private var volumeStep = 0.05
 
@@ -650,27 +752,31 @@ private struct ControlsSettingsPane: View {
         Form {
             Section("步长") {
                 Picker("快进 / 快退", selection: $seekStep) {
-                    ForEach([5.0, 10, 15, 30, 60], id: \.self) { Text("\(Int($0)) 秒").tag($0) }
+                    ForEach(PlayerPreferences.seekSteps, id: \.self) { Text("\(Int($0)) 秒").tag($0) }
                 }
-                Picker("音量步长", selection: $volumeStep) {
-                    ForEach([0.02, 0.05, 0.1], id: \.self) { Text("\(Int($0 * 100))%").tag($0) }
+                if bilibiliOn {
+                    Picker("音量步长", selection: $volumeStep) {
+                        ForEach([0.02, 0.05, 0.1], id: \.self) { Text("\(Int($0 * 100))%").tag($0) }
+                    }
+                }
+            }
+            if bilibiliOn {
+                Section {
+                    ForEach(PlayerPreferences.MouseTrigger.allCases) { trigger in
+                        MouseActionPicker(trigger: trigger)
+                    }
+                } header: {
+                    Text("鼠标操作")
+                } footer: {
+                    Text("默认单击画面为“播放 / 暂停”，双击为“全屏 / 退出全屏”（与 QuickTime 相同），滚轮等其余为“无”；设置后对窗口与全屏均生效。").font(.caption).foregroundStyle(.secondary)
                 }
             }
             Section {
-                ForEach(PlayerPreferences.MouseTrigger.allCases) { trigger in
-                    MouseActionPicker(trigger: trigger)
-                }
-            } header: {
-                Text("鼠标操作")
-            } footer: {
-                Text("默认单击画面为“播放 / 暂停”，双击为“全屏 / 退出全屏”（与 QuickTime 相同），滚轮等其余为“无”；设置后对窗口与全屏均生效。").font(.caption).foregroundStyle(.secondary)
-            }
-            Section {
-                ForEach(ShortcutCommand.allCases) { ShortcutRecorderRow(command: $0) }
+                ForEach(commands) { ShortcutRecorderRow(command: $0) }
                 HStack {
                     Spacer()
                     Button("全部恢复默认") {
-                        for cmd in ShortcutCommand.allCases {
+                        for cmd in commands {
                             UserDefaults.standard.set(cmd.defaultShortcut.storage, forKey: cmd.key)
                         }
                     }
@@ -690,6 +796,7 @@ private struct ControlsSettingsPane: View {
 // MARK: - 8. 缓存与下载
 
 private struct StorageSettingsPane: View {
+    @AppStorage(GeneralSettings.bilibiliEnabledKey) private var bilibiliOn = true
     @AppStorage(MediaCache.enabledKey) private var mediaCacheOn = true
     @AppStorage(MediaCache.limitKey) private var mediaLimit = 2048
     @AppStorage(PlayerPreferences.forwardBufferKey) private var forwardBuffer = 0.0
@@ -700,46 +807,48 @@ private struct StorageSettingsPane: View {
     @State private var mediaSize = "计算中…"
     @State private var imageSize = "计算中…"
     @State private var stats = ""
-    @State private var downloads = DownloadManager.shared
+    private var downloads: DownloadManager { DownloadManager.shared }
 
     var body: some View {
         Form {
-            Section {
-                Toggle(isOn: $mediaCacheOn) {
-                    Text("缓存播放过的片段")
-                    Text("重看、回拖、再次打开同一视频直接读本地")
-                }
-                Picker("容量上限", selection: $mediaLimit) {
-                    Text("512 MB").tag(512)
-                    Text("1 GB").tag(1024)
-                    Text("2 GB").tag(2048)
-                    Text("5 GB").tag(5120)
-                    Text("10 GB").tag(10240)
-                    Text("20 GB").tag(20480)
-                }
-                .disabled(!mediaCacheOn)
-                LabeledContent("已用") {
-                    HStack(spacing: TwinSpacing.s) {
-                        Text(mediaSize + (stats.isEmpty ? "" : " · \(stats)")).foregroundStyle(.secondary)
-                        Button("清除") {
-                            Task {
-                                await MediaCache.shared.clear()
-                                await refresh()
+            if bilibiliOn {
+                Section {
+                    Toggle(isOn: $mediaCacheOn) {
+                        Text("缓存播放过的片段")
+                        Text("重看、回拖、再次打开同一视频直接读本地")
+                    }
+                    Picker("容量上限", selection: $mediaLimit) {
+                        Text("512 MB").tag(512)
+                        Text("1 GB").tag(1024)
+                        Text("2 GB").tag(2048)
+                        Text("5 GB").tag(5120)
+                        Text("10 GB").tag(10240)
+                        Text("20 GB").tag(20480)
+                    }
+                    .disabled(!mediaCacheOn)
+                    LabeledContent("已用") {
+                        HStack(spacing: TwinSpacing.s) {
+                            Text(mediaSize + (stats.isEmpty ? "" : " · \(stats)")).foregroundStyle(.secondary)
+                            Button("清除") {
+                                Task {
+                                    await MediaCache.shared.clear()
+                                    await refresh()
+                                }
                             }
                         }
                     }
+                    Picker("预缓冲", selection: $forwardBuffer) {
+                        Text("自动（系统决定）").tag(0.0)
+                        Text("10 秒").tag(10.0)
+                        Text("30 秒").tag(30.0)
+                        Text("60 秒").tag(60.0)
+                        Text("120 秒").tag(120.0)
+                    }
+                } header: {
+                    Text("播放缓存（哔哩哔哩点播）")
+                } footer: {
+                    Text("超限时按最近使用时间自动清理；直播与 YouTube 不缓存。").font(.caption).foregroundStyle(.secondary)
                 }
-                Picker("预缓冲", selection: $forwardBuffer) {
-                    Text("自动（系统决定）").tag(0.0)
-                    Text("10 秒").tag(10.0)
-                    Text("30 秒").tag(30.0)
-                    Text("60 秒").tag(60.0)
-                    Text("120 秒").tag(120.0)
-                }
-            } header: {
-                Text("播放缓存（哔哩哔哩点播）")
-            } footer: {
-                Text("超限时按最近使用时间自动清理；直播与 YouTube 不缓存。").font(.caption).foregroundStyle(.secondary)
             }
             Section("图片缓存") {
                 LabeledContent("封面与头像") {
@@ -754,50 +863,53 @@ private struct StorageSettingsPane: View {
                     }
                 }
             }
-            Section {
-                FolderPickerRow(title: "保存位置", resolvedURL: DownloadSettings.folder, storedPath: $downloadFolder)
-                Picker("清晰度", selection: $downloadQuality) {
-                    Text("最高（账号能看的最高档）").tag(0)
-                    Text("1080P").tag(80)
-                    Text("720P").tag(64)
-                    Text("480P").tag(32)
-                }
-                Picker("同时下载", selection: $concurrent) {
-                    ForEach(1...4, id: \.self) { Text("\($0) 个").tag($0) }
-                }
-                LabeledContent("已下载") {
-                    Text("\(downloads.items.filter { $0.state == .done }.count) 个 · "
-                        + ByteCountFormatter.string(fromByteCount: downloads.completedBytes, countStyle: .file))
-                        .foregroundStyle(.secondary)
-                }
-            } header: {
-                Text("下载（哔哩哔哩视频与番剧）")
-            } footer: {
-                Text("保存为 MP4（HEVC 优先，不转码），支持断点续传；直播和 YouTube 不支持下载，受版权保护或仅试看的番剧集无法下载。")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            Section {
-                Picker("备用官方线路", selection: $mirror) {
-                    ForEach(CDNPolicy.mirrors, id: \.self) {
-                        Text($0.replacingOccurrences(of: ".bilivideo.com", with: "")).tag($0)
+            if bilibiliOn {
+                Section {
+                    FolderPickerRow(title: "保存位置", resolvedURL: DownloadSettings.folder, storedPath: $downloadFolder)
+                    Picker("清晰度", selection: $downloadQuality) {
+                        Text("最高（账号能看的最高档）").tag(0)
+                        Text("1080P").tag(80)
+                        Text("720P").tag(64)
+                        Text("480P").tag(32)
                     }
+                    Picker("同时下载", selection: $concurrent) {
+                        ForEach(1...4, id: \.self) { Text("\($0) 个").tag($0) }
+                    }
+                    LabeledContent("已下载") {
+                        Text("\(downloads.items.filter { $0.state == .done }.count) 个 · "
+                            + ByteCountFormatter.string(fromByteCount: downloads.completedBytes, countStyle: .file))
+                            .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("下载（哔哩哔哩视频与番剧）")
+                } footer: {
+                    Text("保存为 MP4（HEVC 优先，不转码），支持断点续传；直播和 YouTube 不支持下载，受版权保护或仅试看的番剧集无法下载。")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-            } header: {
-                Text("线路")
-            } footer: {
-                Text("播放与下载只走 B 站官方 CDN，不使用 PCDN；主线路不可用时自动切换。").font(.caption).foregroundStyle(.secondary)
+                Section {
+                    Picker("备用官方线路", selection: $mirror) {
+                        ForEach(CDNPolicy.mirrors, id: \.self) {
+                            Text($0.replacingOccurrences(of: ".bilivideo.com", with: "")).tag($0)
+                        }
+                    }
+                } header: {
+                    Text("线路")
+                } footer: {
+                    Text("播放与下载只走 B 站官方 CDN，不使用 PCDN；主线路不可用时自动切换。").font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .formStyle(.grouped)
-        .task { await refresh() }
+        .task(id: bilibiliOn) { await refresh() }
         .onChange(of: mediaLimit) { MediaCache.shared.applyLimit() }
     }
 
     private func refresh() async {
-        let media = await MediaCache.shared.usage()
-        mediaSize = ByteCountFormatter.string(fromByteCount: media, countStyle: .file)
         let images = await ImagePipeline.shared.diskUsage()
         imageSize = ByteCountFormatter.string(fromByteCount: Int64(images), countStyle: .file)
+        guard bilibiliOn else { return }
+        let media = await MediaCache.shared.usage()
+        mediaSize = ByteCountFormatter.string(fromByteCount: media, countStyle: .file)
         let s = MediaCache.shared.stats
         stats = s.hits + s.misses > 0 ? "本次命中 \(s.hits * 100 / (s.hits + s.misses))%" : ""
     }
@@ -896,7 +1008,7 @@ private struct ContentFilterSection: View {
                 Text("标题含短剧、漫剧、AI 剧或套路词搭配集数")
             }
             if youtubeOn {
-                Toggle("隐藏 YouTube Shorts（60 秒以内）", isOn: $hideShorts)
+                Toggle("隐藏 YouTube 一分钟内的短视频", isOn: $hideShorts)
             }
             RuleEditorRow(
                 title: "屏蔽关键词",
@@ -918,23 +1030,23 @@ private struct ContentFilterSection: View {
     }
 }
 
-/// 空降助手（B 站 Re:BilibiliSponsorBlock 社区节点 + 本地回退，YouTube SponsorBlock 社区数据）。
+/// 空降助手（B 站 Re:BilibiliSponsorBlock 社区节点 + 本地回退）。
 private struct SponsorBlockSection: View {
     @AppStorage(SponsorBlock.enabledKey) private var enabled = true
 
     var body: some View {
         Section {
             Toggle(isOn: $enabled) {
-                Text("启用双平台空降助手")
-                Text("B 站使用 Re:BilibiliSponsorBlock 社区空降节点（自动发现与切换，无数据时回退弹幕/评论本地识别）；YouTube 使用 SponsorBlock（均仅发送视频 ID 哈希前 4 位）")
+                Text("启用哔哩哔哩空降助手")
+                Text("B 站使用 Re:BilibiliSponsorBlock 社区空降节点（自动发现与切换，无数据时回退弹幕/评论本地识别），查询时仅发送视频 ID 哈希前 4 位。")
             }
             if enabled {
                 ForEach(SponsorBlock.Category.allCases) { CategoryRow(category: $0) }
             }
         } header: {
-            Text("空降助手（B 站 & YouTube）")
+            Text("空降助手（哔哩哔哩）")
         } footer: {
-            Text("B 站自动从社区节点列表选择可用服务并故障切换，无需手动配置服务器；未命中或节点不可用时自动回退至弹幕与高赞评论本地识别。YouTube 使用 SponsorBlock（sponsor.ajay.app），跳过后控制条上均可“撤销”。")
+            Text("B 站自动从社区节点列表选择可用服务并故障切换，无需手动配置服务器；未命中或节点不可用时自动回退至弹幕与高赞评论本地识别。跳过后可在控制条上撤销。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }
@@ -963,6 +1075,7 @@ private struct SponsorBlockSection: View {
 
 /// 自定义字体（系统界面、弹幕、字幕）、本地字体导入与双语字幕样式预览。
 private struct FontAndSubtitleSection: View {
+    let bilibiliOn: Bool
     @AppStorage(FontSettings.systemFontKey) private var systemFont = ""
     @AppStorage(FontSettings.danmakuFontKey) private var danmakuFont = ""
     @AppStorage(FontSettings.danmakuStrokeWidthKey) private var danmakuStroke = 3.5
@@ -998,8 +1111,10 @@ private struct FontAndSubtitleSection: View {
                             Text(font.id).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
-                        Button("设弹幕") { danmakuFont = font.familyName }.controlSize(.small)
-                        Button("设字幕") { subtitleFont = font.familyName }.controlSize(.small)
+                        if bilibiliOn {
+                            Button("设弹幕") { danmakuFont = font.familyName }.controlSize(.small)
+                            Button("设字幕") { subtitleFont = font.familyName }.controlSize(.small)
+                        }
                         Button("删除", role: .destructive) {
                             FontSettings.removeImportedFont(font)
                             if systemFont == font.familyName { systemFont = "" }
@@ -1015,53 +1130,55 @@ private struct FontAndSubtitleSection: View {
                 Text("跟随 macOS 系统默认").tag("")
                 ForEach(families, id: \.self) { Text($0).tag($0) }
             }
-            Picker("弹幕字体", selection: $danmakuFont) {
-                Text("跟随系统默认").tag("")
-                ForEach(families, id: \.self) { Text($0).tag($0) }
+            if bilibiliOn {
+                Picker("弹幕字体", selection: $danmakuFont) {
+                    Text("跟随系统默认").tag("")
+                    ForEach(families, id: \.self) { Text($0).tag($0) }
+                }
+                HStack {
+                    Text("弹幕描边粗细")
+                    Slider(value: $danmakuStroke, in: 1...6, step: 0.5)
+                    Text(String(format: "%.1fpx", danmakuStroke))
+                        .font(TwinFont.meta).monospacedDigit().frame(width: 42, alignment: .trailing)
+                }
+                Toggle("弹幕柔和投影（Retina 显示增强）", isOn: $danmakuShadow)
+                Picker("字幕字体", selection: $subtitleFont) {
+                    Text("跟随系统默认").tag("")
+                    ForEach(families, id: \.self) { Text($0).tag($0) }
+                }
+                HStack {
+                    Text("字幕字号")
+                    Slider(value: $subtitleSize, in: 13...32, step: 1)
+                    Text("\(Int(subtitleSize))pt")
+                        .font(TwinFont.meta).monospacedDigit().frame(width: 42, alignment: .trailing)
+                }
+                HStack {
+                    Text("字幕底色不透明度")
+                    Slider(value: $subtitleBgOpacity, in: 0...0.95, step: 0.05)
+                    Text("\(Int((subtitleBgOpacity * 100).rounded()))%")
+                        .font(TwinFont.meta).monospacedDigit().frame(width: 42, alignment: .trailing)
+                }
+                // 实时双语字幕预览
+                VStack(spacing: 3) {
+                    Text("Welcome to TwinTV · 双语字幕预览")
+                        .font(FontSettings.swiftUIFont(family: subtitleFont, size: subtitleSize, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .shadow(color: .black.opacity(0.85), radius: 2, y: 1)
+                    Text("支持自定义字体、字号与高对比度阴影")
+                        .font(FontSettings.swiftUIFont(family: subtitleFont, size: max(12, subtitleSize * 0.84), weight: .medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                        .shadow(color: .black.opacity(0.85), radius: 2, y: 1)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(TwinSpacing.m)
+                .background(
+                    Color.black.opacity(max(0.25, subtitleBgOpacity)),
+                    in: RoundedRectangle(cornerRadius: TwinRadius.cover, style: .continuous))
             }
-            HStack {
-                Text("弹幕描边粗细")
-                Slider(value: $danmakuStroke, in: 1...6, step: 0.5)
-                Text(String(format: "%.1fpx", danmakuStroke))
-                    .font(TwinFont.meta).monospacedDigit().frame(width: 42, alignment: .trailing)
-            }
-            Toggle("弹幕柔和投影（Retina 显示增强）", isOn: $danmakuShadow)
-            Picker("字幕字体", selection: $subtitleFont) {
-                Text("跟随系统默认").tag("")
-                ForEach(families, id: \.self) { Text($0).tag($0) }
-            }
-            HStack {
-                Text("字幕字号")
-                Slider(value: $subtitleSize, in: 13...32, step: 1)
-                Text("\(Int(subtitleSize))pt")
-                    .font(TwinFont.meta).monospacedDigit().frame(width: 42, alignment: .trailing)
-            }
-            HStack {
-                Text("字幕底色不透明度")
-                Slider(value: $subtitleBgOpacity, in: 0...0.95, step: 0.05)
-                Text("\(Int((subtitleBgOpacity * 100).rounded()))%")
-                    .font(TwinFont.meta).monospacedDigit().frame(width: 42, alignment: .trailing)
-            }
-            // 实时双语字幕预览
-            VStack(spacing: 3) {
-                Text("Welcome to TwinTV · 双语字幕预览")
-                    .font(FontSettings.swiftUIFont(family: subtitleFont, size: subtitleSize, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.85), radius: 2, y: 1)
-                Text("支持自定义字体、字号与高对比度阴影")
-                    .font(FontSettings.swiftUIFont(family: subtitleFont, size: max(12, subtitleSize * 0.84), weight: .medium))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .shadow(color: .black.opacity(0.85), radius: 2, y: 1)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(TwinSpacing.m)
-            .background(
-                Color.black.opacity(max(0.25, subtitleBgOpacity)),
-                in: RoundedRectangle(cornerRadius: TwinRadius.cover, style: .continuous))
         } header: {
-            Text("字体与字幕外观")
+            Text(bilibiliOn ? "字体与字幕外观" : "界面字体")
         } footer: {
-            Text("当前屏幕：\(FontSettings.displayCapabilitiesSummary())。自定义字体即时生效，弹幕与字幕互不干扰。")
+            Text("当前屏幕为\(FontSettings.displayCapabilitiesSummary())。自定义字体即时生效。")
                 .font(.caption).foregroundStyle(.secondary)
         }
     }

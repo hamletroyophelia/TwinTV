@@ -14,13 +14,21 @@ final class PlaybackCenter {
     /// 有播放器在前台时为 true；菜单栏里无修饰键的快捷键（空格、D、F、方向键）只在这时启用，
     /// 否则会抢走搜索框等文本输入里的按键。
     private(set) var hasActivePlayer = false {
-        didSet { PlaybackMenuState.shared.hasActivePlayer = hasActivePlayer }
+        didSet {
+            PlaybackMenuState.shared.hasActivePlayer = hasActivePlayer
+            if !hasActivePlayer {
+                PlaybackMenuState.shared.youtube = false
+                PlaybackMenuState.shared.live = false
+                PlaybackMenuState.shared.series = false
+            }
+        }
     }
     /// 当前是否正在持有防息屏 / 防 App Nap 电源断言（仅在实际播放期间为 true）。
     private(set) var preventsDisplaySleep = false
 
     @ObservationIgnored private var currentOwner: ObjectIdentifier?
     @ObservationIgnored private var stopCurrent: (() -> Void)?
+    @ObservationIgnored private var pauseCurrent: (() -> Void)?
     @ObservationIgnored private var sleepActivity: NSObjectProtocol?
 
     /// 仅使用 `.idleDisplaySleepDisabled`：只阻止无操作息屏，不干预 CPU 调度、定时器合并或系统休眠策略。
@@ -36,7 +44,7 @@ final class PlaybackCenter {
     init() {}
 
     /// 由播放者在真正开始播放前调用。同一个 owner 重复调用（换分 P、换画质）不会停止自己。
-    func claim(owner: AnyObject, stop: @escaping () -> Void) {
+    func claim(owner: AnyObject, pause: (() -> Void)? = nil, stop: @escaping () -> Void) {
         let id = ObjectIdentifier(owner)
         if currentOwner != id {
             endSleepAssertion()
@@ -44,6 +52,10 @@ final class PlaybackCenter {
         }
         currentOwner = id
         stopCurrent = stop
+        pauseCurrent = pause ?? stop
+        PlaybackMenuState.shared.youtube = owner is YouTubePlayerController
+        PlaybackMenuState.shared.live = owner is LivePlayerModel || (owner as? YouTubePlayerController)?.isLive == true
+        PlaybackMenuState.shared.series = (owner as? PlayerModel)?.lastRequest?.series == true
         hasActivePlayer = true
     }
 
@@ -63,13 +75,14 @@ final class PlaybackCenter {
         endSleepAssertion()
         currentOwner = nil
         stopCurrent = nil
+        pauseCurrent = nil
         hasActivePlayer = false
     }
 
     /// 暂停当前活跃播放者并立即释放防息屏断言（供睡眠定时等场景调用）。
     func pauseActive() {
         endSleepAssertion()
-        stopCurrent?()
+        pauseCurrent?()
     }
 
     /// 应用退出时兜底清理：停止活跃播放器并释放防息屏断言。
@@ -78,6 +91,7 @@ final class PlaybackCenter {
         endSleepAssertion()
         currentOwner = nil
         stopCurrent = nil
+        pauseCurrent = nil
         hasActivePlayer = false
         stop?()
     }
@@ -111,6 +125,11 @@ import Combine
 final class PlaybackMenuState: ObservableObject {
     static let shared = PlaybackMenuState()
     @Published var hasActivePlayer = false
+    @Published var youtube = false
+    @Published var live = false
+    @Published var series = false
+    var supportsMini: Bool { hasActivePlayer && !series && (youtube || !live) }
+    var supportsMusic: Bool { hasActivePlayer && !live && !series && !youtube }
     /// 正在任何文本输入框（评论、弹幕、搜索框、屏蔽词、打开链接等）里打字。
     @Published var typing = false
     /// 搜索页、打开链接、下载列表、播放清单、UP 空间等上层浮层盖住播放页时，禁用单键播放快捷键。

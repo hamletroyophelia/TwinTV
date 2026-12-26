@@ -6,6 +6,8 @@ import SwiftUI
 struct CommandPaletteView: View {
     enum Action {
         case section(MainView.Section)
+        case home(HomeTabView.Tab)
+        case mine(MineTabView.Tab)
         case queue
         case downloads
         case openLink
@@ -95,11 +97,11 @@ struct CommandPaletteView: View {
             list.append(CommandItem(
                 id: "nav-home", title: "首页", subtitle: "哔哩哔哩 · 推荐与首页",
                 icon: "house.fill", category: "导航", shortcut: "⌘1", accent: TwinTheme.bilibili,
-                keywords: ["home", "bili", "bilibili", "推荐", "首页"], action: .section(.home)))
+                keywords: ["home", "bili", "bilibili", "推荐", "首页"], action: .home(.recommend)))
             list.append(CommandItem(
                 id: "nav-hots", title: "热门", subtitle: "哔哩哔哩 · 综合热门与排行榜",
                 icon: "flame.fill", category: "导航", shortcut: nil, accent: TwinTheme.bilibili,
-                keywords: ["hots", "trending", "rank", "热门", "排行", "热榜"], action: .section(.home)))
+                keywords: ["hots", "trending", "rank", "热门", "排行", "热榜"], action: .home(.hots)))
             list.append(CommandItem(
                 id: "nav-dynamic", title: "动态", subtitle: "哔哩哔哩 · 关注 UP 主更新",
                 icon: "wind", category: "导航", shortcut: "⌘2", accent: TwinTheme.bilibili,
@@ -107,15 +109,15 @@ struct CommandPaletteView: View {
             list.append(CommandItem(
                 id: "nav-history", title: "历史", subtitle: "哔哩哔哩 · 我的历史记录",
                 icon: "clock.arrow.circlepath", category: "导航", shortcut: "⌘3", accent: TwinTheme.bilibili,
-                keywords: ["history", "mine", "历史", "观看记录", "我的"], action: .section(.mine)))
+                keywords: ["history", "mine", "历史", "观看记录", "我的"], action: .mine(.history)))
             list.append(CommandItem(
                 id: "nav-collection", title: "收藏", subtitle: "哔哩哔哩 · 我的收藏夹",
                 icon: "star.fill", category: "导航", shortcut: nil, accent: TwinTheme.bilibili,
-                keywords: ["collection", "favorite", "star", "收藏", "收藏夹"], action: .section(.mine)))
+                keywords: ["collection", "favorite", "star", "收藏", "收藏夹"], action: .mine(.collection)))
             list.append(CommandItem(
                 id: "nav-later", title: "稍后再看", subtitle: "哔哩哔哩 · 待看列表",
                 icon: "bookmark.fill", category: "导航", shortcut: nil, accent: TwinTheme.bilibili,
-                keywords: ["later", "watch later", "稍后再看", "待看"], action: .section(.mine)))
+                keywords: ["later", "watch later", "稍后再看", "待看"], action: .mine(.later)))
         }
 
         if youtubeOn {
@@ -165,24 +167,28 @@ struct CommandPaletteView: View {
         if playbackState.hasActivePlayer {
             list.append(CommandItem(
                 id: "play-toggle", title: "播放 / 暂停", subtitle: "切换当前播放器状态",
-                icon: "playpause.fill", category: "播放", shortcut: "Space", accent: accent,
+                icon: "playpause.fill", category: "播放", shortcut: ShortcutCommand.playPause.shortcut?.display, accent: accent,
                 keywords: ["play", "pause", "播放", "暂停"], action: .playbackNotification(.twinTogglePlay)))
             list.append(CommandItem(
                 id: "play-fullscreen", title: "切换全屏", subtitle: "进入或退出独立全屏窗口",
-                icon: "arrow.up.left.and.arrow.down.right", category: "播放", shortcut: "F", accent: accent,
+                icon: "arrow.up.left.and.arrow.down.right", category: "播放", shortcut: ShortcutCommand.fullScreen.shortcut?.display, accent: accent,
                 keywords: ["fullscreen", "全屏"], action: .playbackNotification(.twinToggleFullScreen)))
             list.append(CommandItem(
                 id: "play-pip", title: "切换画中画", subtitle: "在桌面悬浮画中画窗口",
-                icon: "pip.enter", category: "播放", shortcut: "P", accent: accent,
+                icon: "pip.enter", category: "播放", shortcut: ShortcutCommand.pictureInPicture.shortcut?.display, accent: accent,
                 keywords: ["pip", "画中画"], action: .playbackNotification(.twinTogglePictureInPicture)))
-            list.append(CommandItem(
-                id: "play-music-mode", title: "音乐模式 / 同步歌词", subtitle: "切换沉浸式音乐与歌词视图",
-                icon: "music.mic", category: "播放", shortcut: "⌘⇧M", accent: accent,
-                keywords: ["music mode", "lyrics", "音乐模式", "歌词"], action: .playbackNotification(.twinToggleMusicMode)))
-            list.append(CommandItem(
-                id: "play-mini", title: "应用内小窗 / 恢复", subtitle: "收起或展开角落悬浮小窗",
-                icon: "rectangle.inset.bottomright.filled", category: "播放", shortcut: "⌘⇧I", accent: accent,
-                keywords: ["mini", "miniplayer", "小窗"], action: .playbackNotification(.twinToggleMiniPlayer)))
+            if playbackState.supportsMusic {
+                list.append(CommandItem(
+                    id: "play-music-mode", title: "音乐模式 / 同步歌词", subtitle: "切换沉浸式音乐与歌词视图",
+                    icon: "music.mic", category: "播放", shortcut: "⌘⇧M", accent: accent,
+                    keywords: ["music mode", "lyrics", "音乐模式", "歌词"], action: .playbackNotification(.twinToggleMusicMode)))
+            }
+            if playbackState.supportsMini {
+                list.append(CommandItem(
+                    id: "play-mini", title: "应用内小窗 / 恢复", subtitle: "收起或展开角落悬浮小窗",
+                    icon: "rectangle.inset.bottomright.filled", category: "播放", shortcut: "⌘⇧I", accent: accent,
+                    keywords: ["mini", "miniplayer", "小窗"], action: .playbackNotification(.twinToggleMiniPlayer)))
+            }
         }
 
         let themes: [(id: String, value: Int, title: String, icon: String, keywords: [String])] = [
@@ -225,6 +231,10 @@ struct CommandPaletteView: View {
         .onAppear {
             selectedIndex = 0
             didExecute = false
+        }
+        .task {
+            await Task.yield()
+            guard !Task.isCancelled else { return }
             fieldFocused = true
         }
         .onDisappear {

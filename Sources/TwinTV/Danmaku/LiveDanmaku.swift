@@ -149,7 +149,7 @@ final class LiveDanmakuClient {
                     }
                 } catch {
                     guard !Task.isCancelled else { break }
-                    NSLog("[LiveDanmaku] disconnected, will reconnect: %@", String(describing: error))
+                    NSLog("[LiveDanmaku] disconnected, will reconnect (%ld)", (error as NSError).code)
                     // 轮完一圈节点后重新拉一次 token 与节点列表（token 可能已过期）。
                     if let count = cachedInfo?.hosts.count, count > 0, (policy.attempt + 1).isMultiple(of: count) {
                         cachedInfo = nil
@@ -166,13 +166,7 @@ final class LiveDanmakuClient {
     static func ensureOfficialBuvid() async {
         let current = await BiliHTTP.shared.cookies.value("buvid3") ?? ""
         guard !current.contains("-") else { return }
-        struct SPI: Decodable { let data: Payload?; struct Payload: Decodable { let b_3: String?; let b_4: String? } }
-        guard let raw = try? await BiliHTTP.shared.get("https://api.bilibili.com/x/frontend/finger/spi"),
-            let spi = try? JSONDecoder().decode(SPI.self, from: raw), let b3 = spi.data?.b_3, !b3.isEmpty
-        else { return }
-        var values = ["buvid3": b3]
-        if let b4 = spi.data?.b_4, !b4.isEmpty { values["buvid4"] = b4 }
-        await BiliHTTP.shared.cookies.set(values)
+        await BiliHTTP.shared.ensureBuvid()
     }
 
     private func startHeartbeat(for ws: URLSessionWebSocketTask) {

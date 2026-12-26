@@ -93,11 +93,6 @@ extension BiliAPI {
     }
 }
 
-private actor OffsetBox {
-    var offset = ""
-    func set(_ o: String) { offset = o }
-}
-
 extension VideoCardItem {
     init(dynamic d: DynamicVideo, index: Int) {
         self.init(
@@ -106,20 +101,19 @@ extension VideoCardItem {
             viewCount: TwinFormat.num2w(d.stat.view), danmakuCount: TwinFormat.num2w(d.stat.danmaku),
             rightBottomBadge: TwinFormat.sec2Time(d.duration), reason: "", promotionMark: nil,
             target: .video(bvid: d.bvid))
+        authorName = d.owner.name
+        ownerID = d.owner.mid
     }
 }
 
 extension FeedPresenter {
     /// 全部关注的视频动态：按 offset 翻页，对应上游 `DynamicVideoRequest`。
     static func dynamicAll() -> FeedPresenter {
-        let box = OffsetBox()
-        return FeedPresenter(unfiltered: true) { page, _ in
-            if page == 1 { await box.set("") }
-            let result = try await BiliAPI.getDynamicVideo(page: page, offset: await box.offset)
-            await box.set(result.offset)
+        FeedPresenter(unfiltered: true) { page, _, cursor in
+            let result = try await BiliAPI.getDynamicVideo(page: page, offset: cursor.token ?? "")
             return FeedPage(
                 items: result.items.enumerated().map { VideoCardItem(dynamic: $0.element, index: page * 1000 + $0.offset) },
-                noMore: !result.hasMore)
+                noMore: !result.hasMore || result.offset.isEmpty, next: .init(token: result.offset))
         }
     }
 

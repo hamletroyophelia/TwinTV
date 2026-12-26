@@ -19,6 +19,7 @@ enum NetClient {
         let config = URLSessionConfiguration.default
         config.httpCookieStorage = nil
         config.httpShouldSetCookies = false
+        config.urlCredentialStorage = nil
         switch profile {
         case .api:
             config.urlCache = nil
@@ -38,6 +39,18 @@ enum NetClient {
         }
         return config
     }
+
+    /// Credential-bearing requests should never be sent on to a different origin.
+    final class SameOrigin: NSObject, URLSessionTaskDelegate, Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? {
+            guard let source = task.originalRequest?.url, let target = request.url,
+                  source.scheme == "https", target.scheme == source.scheme, target.host == source.host,
+                  target.port == source.port, target.user == nil, target.password == nil else { return nil }
+            return request
+        }
+    }
+    static let authenticated = URLSession(configuration: configuration(.api), delegate: SameOrigin(), delegateQueue: nil)
 
     /// 小体积 JSON 与 WebSocket 共用的会话。
     static let api = URLSession(configuration: configuration(.api))
